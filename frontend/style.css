@@ -709,3 +709,208 @@ h1::before {
         display: none;
     }
 }
+
+/* Phone layout: preserve the desktop art direction while giving dense audit
+   content a calmer, single-column reading rhythm. */
+@media (max-width: 42rem) {
+    body {
+        width: 100%;
+        padding: max(3rem, env(safe-area-inset-top)) max(1.25rem, env(safe-area-inset-right)) max(2.5rem, env(safe-area-inset-bottom)) max(1.25rem, env(safe-area-inset-left));
+        font-size: 0.9375rem;
+        line-height: 1.55;
+    }
+
+    body::before {
+        height: 20rem;
+    }
+
+    h1 {
+        max-width: 9ch;
+        margin-bottom: 2.5rem;
+        font-size: clamp(2.75rem, 14vw, 3.75rem);
+        line-height: 0.95;
+        letter-spacing: -0.065em;
+    }
+
+    h1::before {
+        width: 2.5rem;
+        margin-bottom: 1.25rem;
+    }
+
+    .url-label {
+        margin-bottom: 0.75rem;
+        font-size: 0.875rem;
+    }
+
+    .search-box {
+        flex-direction: column;
+        gap: 0.75rem;
+        max-width: none;
+    }
+
+    #article-url,
+    #search-button {
+        min-height: 3.5rem;
+        font-size: 1rem;
+    }
+
+    #search-button {
+        width: 100%;
+    }
+
+    #result {
+        margin-top: 2.5rem;
+    }
+
+    .audit-results {
+        gap: 1rem;
+    }
+
+    .result-card,
+    .state-card,
+    .score-card {
+        padding: 1.25rem;
+        border-radius: 0.75rem;
+    }
+
+    .summary-main {
+        grid-template-columns: 1fr;
+        gap: 1.25rem;
+        align-items: start;
+    }
+
+    .summary-score-value {
+        margin-top: 0.75rem;
+        font-size: clamp(3rem, 16vw, 4rem);
+    }
+
+    .summary-status {
+        max-width: none;
+    }
+
+    .summary-explanation {
+        padding-top: 1rem;
+        border-top: 1px solid var(--border);
+    }
+
+    .summary-metrics {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1.25rem 1rem;
+        margin-top: 1.25rem;
+        padding-top: 1.25rem;
+    }
+
+    .summary-metrics strong {
+        font-size: 1.75rem;
+    }
+
+    .section-heading {
+        align-items: flex-start;
+    }
+
+    .section-count {
+        flex: 0 0 auto;
+    }
+
+    .headline-analysis .headline-value {
+        margin-top: 1.25rem;
+        font-size: 1.25rem;
+    }
+
+    .headline-checks {
+        grid-template-columns: 1fr;
+        gap: 0;
+        margin-top: 1.25rem;
+    }
+
+    .headline-check {
+        padding-top: 1rem;
+    }
+
+    .headline-check + .headline-check {
+        margin-top: 1rem;
+    }
+
+    .check-header,
+    .claim-header,
+    .source-item-heading {
+        align-items: flex-start;
+    }
+
+    .headline-status,
+    .verdict {
+        flex: 0 0 auto;
+        max-width: 55%;
+        text-align: right;
+    }
+
+    .claims {
+        gap: 1.25rem;
+    }
+
+    .claim-card {
+        padding-top: 1.25rem;
+    }
+
+    .claim-text {
+        margin-top: 1rem;
+        font-size: 1rem;
+        line-height: 1.55;
+    }
+
+    .claim-summary {
+        display: grid;
+        gap: 0.25rem;
+    }
+
+    .claim-summary span + span::before {
+        display: none;
+    }
+
+    .claim-explanation {
+        margin-top: 1rem;
+        padding: 1rem;
+    }
+
+    .claim-detail-list ul {
+        padding-inline-start: 1.125rem;
+    }
+
+    .source-item {
+        padding: 1rem;
+    }
+
+    .source-item-heading {
+        display: grid;
+        gap: 0.75rem;
+    }
+
+    .source-item-heading a {
+        width: fit-content;
+        min-height: 2.75rem;
+        padding: 0.625rem 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: 0.5rem;
+        background: var(--background);
+        text-decoration: none;
+    }
+
+    .source-item-meta {
+        display: grid;
+        gap: 0.25rem;
+        margin-top: 0.75rem;
+    }
+
+    .source-item-meta span + span::before {
+        display: none;
+    }
+
+    .state-card {
+        gap: 0.75rem;
+    }
+
+    .retry-button {
+        width: 100%;
+        min-height: 3rem;
+    }
+}
