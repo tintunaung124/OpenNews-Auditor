@@ -1,37 +1,85 @@
 <!DOCTYPE html>
-
 <html lang="en">
 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>OpenNews Auditor</title>
+    <meta name="theme-color" content="#171512">
+    <title>OpenNews Auditor | Edition desk</title>
     <link rel="stylesheet" href="/static/style.css">
     <script src="/static/script.js" defer></script>
-
 </head>
 
 <body>
-    <h1>OpenNews Auditor</h1>
-    
-    <label class="url-label" for="article-url">Enter a news article URL
+    <main class="edition" aria-labelledby="masthead-title">
+        <header class="masthead">
+            <div class="masthead-meta">
+                <span>OpenNews desk</span>
+                <span>Edition 01</span>
+                <span>Fact-checking report</span>
+            </div>
+            <div class="masthead-row">
+                <div>
+                    <p class="eyebrow">Independent evidence, plainly filed</p>
+                    <h1 id="masthead-title">OpenNews Auditor</h1>
+                </div>
+                <div class="masthead-mark" aria-hidden="true"><span>O</span><span>N</span></div>
+            </div>
+            <div class="masthead-rule" aria-hidden="true"></div>
+            <p class="masthead-note">Paste a news article URL. We extract its claims and check them against external sources.</p>
+        </header>
 
-    </label>
+        <section class="assignment" aria-labelledby="assignment-title">
+            <div class="section-kicker"><span>01</span><span>Assignment desk</span></div>
+            <div class="assignment-copy">
+                <h2 id="assignment-title">File an article for review</h2>
+                <p>Start with the original article link. The report keeps the headline, claims, verdicts, and evidence together.</p>
+            </div>
+            <label class="url-label" for="article-url">Article URL</label>
+            <div class="search-box">
+                <input type="url" id="article-url" placeholder="https://news.example.com/article" autocomplete="url">
+                <button id="search-button" type="button">Begin audit <span aria-hidden="true">→</span></button>
+            </div>
+            <p class="field-note">Use a full article URL. Analysis can take a few minutes.</p>
+        </section>
 
-<div class="search-box">
+        <div class="edition-grid">
+            <aside class="desk-note ruled-panel">
+                <div class="section-kicker"><span>Field note</span><span aria-hidden="true">✦</span></div>
+                <h2>Read the evidence before the mood.</h2>
+                <p>Headlines can make a claim feel settled before the sources do. The report separates the two.</p>
+                <div class="mini-rule" aria-hidden="true"></div>
+                <p class="mono-note">A calm report is a useful report.</p>
+            </aside>
 
-    <input 
-        type="text" 
-        id="article-url" 
-        placeholder="https://..."
-    >
+            <section id="result" class="report-area" aria-live="polite">
+                <div class="state-card empty-state-card">
+                    <div class="halftone-mark" aria-hidden="true">✦</div>
+                    <div>
+                        <span class="section-label">Awaiting a filing</span>
+                        <h2>Ready for an article</h2>
+                        <p>Enter a URL above to extract factual claims and compare them with independent evidence.</p>
+                    </div>
+                </div>
+            </section>
 
-    <button id="search-button">Search</button>
+            <aside class="issue-note dark-panel">
+                <div class="section-kicker"><span>Desk standard</span><span aria-hidden="true">◎</span></div>
+                <h2>Trust is shown, not assumed.</h2>
+                <ul>
+                    <li>Claims stay attached to their sources.</li>
+                    <li>Unverified is different from false.</li>
+                    <li>Every result explains its limits.</li>
+                </ul>
+            </aside>
+        </div>
 
-</div>
-
-<div id="result"></div>
-
+        <footer class="edition-footer">
+            <span>OpenNews Auditor</span>
+            <span>Evidence desk / public edition</span>
+            <span>Not a substitute for judgment.</span>
+        </footer>
+    </main>
 </body>
 
 </html>

@@ -1,6 +1,6 @@
 # OpenNews Auditor — Editorial Noir UI Design
 
-Status: approved as a design-test direction. Production approval is pending prototype review.
+Status: approved as a design-test direction. Production approval is blocked until the Section 14 prototype checks pass.
 
 Pending review items:
 
@@ -86,7 +86,8 @@ The default mode is warm paper. A dark “night desk” mode may be added later,
 | `oxblood-500` | `#9B4A3F` | Warning tint and active accents |
 | `olive-700` | `#4F5A3D` | Supported evidence and positive signal |
 | `yellow-300` | `#C9A44C` | Decorative editorial highlight only; do not use for focus |
-| `focus-ink` | `#6B4D0E` | Keyboard focus ring with sufficient contrast on paper and ink surfaces |
+| `focus-ink` | `#6B4D0E` | Keyboard focus ring for paper and other light surfaces |
+| `focus-paper` | `#F1E7D1` | Keyboard focus ring for `night-900`, `night-800`, and image panels |
 
 ### Application rules
 
@@ -94,7 +95,8 @@ The default mode is warm paper. A dark “night desk” mode may be added later,
 - Use `oxblood-700` for “Contradicted” or a material warning, never as a general brand gradient.
 - Use `olive-700` for “Supported,” not bright green. It should feel like a rubber stamp, not a success dashboard.
 - Use `ink-500` only for supporting text that meets the tested contrast target on its actual background. Do not place it on `paper-300` or textured image areas.
-- Use `focus-ink` for focus indicators. The decorative `yellow-300` is not a focus color.
+- Use `focus-ink` for focus indicators on paper and other light surfaces.
+- Use `focus-paper` for focus indicators on dark or image panels. The decorative `yellow-300` is not a focus color.
 - Never use a full-page gradient. If a tint is needed, use a flat paper variation or an image overlay.
 - Texture opacity: 2–6% for paper grain; 8–12% maximum for a hero or poster panel.
 
@@ -302,7 +304,7 @@ Motion should feel like paper being filed or ink settling, not a software dashbo
 - Results: score placard appears first; claim sections follow in a 40–70ms stagger, capped at 280ms total.
 - Expand source notes: use a 160ms height/opacity transition with no bounce.
 - Hover: change border, underline, or ink tone; avoid scale transforms.
-- Focus: use a 2px `focus-ink` ring with 3px offset. Test it against every paper, ink, and image surface.
+- Focus: use a 2px ring with a 3px offset. Use `focus-ink` on light surfaces and `focus-paper` on dark or image panels.
 - `prefers-reduced-motion: reduce`: remove stagger, sweeps, and transitions while retaining state changes.
 
 ## 11. Responsive behavior
@@ -342,6 +344,7 @@ Motion should feel like paper being filed or ink settling, not a software dashbo
   --olive-700: #4f5a3d;
   --yellow-300: #c9a44c;
   --focus-ink: #6b4d0e;
+  --focus-paper: #f1e7d1;
 
   --edition-max: 84rem;
   --edition-gutter: clamp(1rem, 3vw, 3rem);
@@ -359,7 +362,8 @@ Motion should feel like paper being filed or ink settling, not a software dashbo
 Before production review, test the prototype against the current UI with the same successful response, no-claims response, no-sources response, no-score response, invalid URL, backend error, network failure, and retry flow.
 
 - All current product functions listed in Section 8 still work.
-- `ink-500` and `focus-ink` pass contrast checks on every intended surface.
+- `ink-500` passes contrast checks on every intended light surface.
+- `focus-ink` passes contrast checks on light surfaces, and `focus-paper` passes contrast checks on dark and image panels.
 - Utility text never renders below `0.75rem` or `12px`, with a line-height of at least `1.2`.
 - The page remains usable before, during, and after font loading.
 - Error and empty states provide a clear next action.
