@@ -1,6 +1,14 @@
 # OpenNews Auditor — Editorial Noir UI Design
 
-Status: design-test branch (`design/editorial-noir-ui-test`)
+Status: approved as a design-test direction. Production approval is pending prototype review.
+
+Pending review items:
+
+- Raise `ink-500` and focus-ring contrast to accessible values.
+- Set a larger minimum size for utility text.
+- Define and test the font-loading plan.
+- Add designed error and empty states.
+- Preserve every current audit function during the prototype.
 
 This specification defines the visual system for the OpenNews Auditor redesign. It is intentionally grounded in the two supplied references: a 1940s broadsheet with theatrical editorial hierarchy, and a weathered noir poster built from framed panels, dramatic imagery, and a limited sepia/black/red palette.
 
@@ -71,19 +79,22 @@ The default mode is warm paper. A dark “night desk” mode may be added later,
 | `paper-300` | `#B79D73` | Disabled controls, low-priority rules |
 | `ink-900` | `#171512` | Primary text and strongest borders |
 | `ink-700` | `#39332A` | Body text, secondary borders |
-| `ink-500` | `#716656` | Metadata, captions, supporting copy |
+| `ink-500` | `#5E5141` | Metadata, captions, supporting copy; chosen for contrast on paper |
 | `night-900` | `#111313` | Dark image/panel ground |
 | `night-800` | `#1B1B19` | Dark section fill |
 | `oxblood-700` | `#702F2B` | Contradiction, warning, selected emphasis |
 | `oxblood-500` | `#9B4A3F` | Warning tint and active accents |
 | `olive-700` | `#4F5A3D` | Supported evidence and positive signal |
-| `yellow-300` | `#C9A44C` | Focus ring, editorial highlight only |
+| `yellow-300` | `#C9A44C` | Decorative editorial highlight only; do not use for focus |
+| `focus-ink` | `#6B4D0E` | Keyboard focus ring with sufficient contrast on paper and ink surfaces |
 
 ### Application rules
 
 - Body text must meet WCAG AA contrast against its surface.
 - Use `oxblood-700` for “Contradicted” or a material warning, never as a general brand gradient.
 - Use `olive-700` for “Supported,” not bright green. It should feel like a rubber stamp, not a success dashboard.
+- Use `ink-500` only for supporting text that meets the tested contrast target on its actual background. Do not place it on `paper-300` or textured image areas.
+- Use `focus-ink` for focus indicators. The decorative `yellow-300` is not a focus color.
 - Never use a full-page gradient. If a tint is needed, use a flat paper variation or an image overlay.
 - Texture opacity: 2–6% for paper grain; 8–12% maximum for a hero or poster panel.
 
@@ -107,9 +118,20 @@ Typography carries most of the reference character. Load fonts locally or throug
 | Section title | `1.5–2.25rem` | `1.35–1.8rem` | Condensed bold, uppercase |
 | Claim text | `1.2–1.45rem` | `1.1–1.25rem` | Reading serif, line-height 1.35 |
 | Body | `1rem` | `.975rem` | Reading serif, line-height 1.55 |
-| Utility | `.7–.8rem` | `.7–.78rem` | Mono, uppercase, tracked |
+| Utility | `.75–.8rem` | `.75–.8rem` | Mono, uppercase, tracked; never below 12px |
 
 Use uppercase display text sparingly. Never set long explanatory paragraphs in all caps.
+
+### Font-loading plan
+
+Self-host the selected display, condensed, reading, and utility fonts as WOFF2 files under the frontend asset directory. Load only the weights used by the interface.
+
+1. Declare each face with `font-display: swap` and a metric-compatible fallback stack.
+2. Preload only the display face used by the first viewport. Do not preload every family.
+3. Keep the fallback layout stable by matching `size-adjust`, `ascent-override`, `descent-override`, and `line-gap-override` values to the shipped font.
+4. Use the fallback stack if a font fails to load. The interface must remain readable and functional without network access.
+5. Test the first paint with a slow connection and with fonts disabled. No content may depend on a font finishing its load.
+6. Review font licenses before committing font files. Record the selected family, weights, license, and source in the frontend asset documentation.
 
 ## 6. Layout and composition
 
@@ -207,7 +229,53 @@ Use a dark image-like panel only for the article excerpt or an optional source p
 
 Use monochrome halftone or duotone editorial illustrations for empty states, hero areas, and optional source imagery. Illustrations should depict observation, archives, presses, documents, or city/newsroom motifs. Do not use Batman, the cat, or recognizable protected reference imagery as product assets.
 
-## 8. Decoration and material treatment
+### Error states
+
+Errors use the same framed editorial language as successful results, but they must state the recovery action clearly.
+
+- **Empty URL:** keep the search strip visible, focus the URL field, and show “Enter a complete article URL, then try again.” beside the field.
+- **Request failure:** show an oxblood left rule, the heading “We could not complete the audit,” the returned error in plain text, and a **Try again** button.
+- **Invalid article response:** explain that the page could not be read or did not contain enough article content. Keep the entered URL so the user can correct it.
+- **Temporary service failure:** identify the service problem without exposing a stack trace. Preserve the retry action.
+- **Partial result:** show the available score, claims, and sources. Mark missing sections as “Not available” instead of replacing the entire report with an error.
+
+Errors must remain visible to screen readers with `role="alert"` or `aria-live="polite"`, as appropriate. The retry control must work with keyboard input.
+
+### Empty states
+
+Empty states explain why there is no content and what the user can do next. They do not look like failed audits.
+
+- **Before the first audit:** show a small halftone newsroom illustration, the line “Ready for an article,” and one sentence explaining that the tool extracts claims and checks external evidence.
+- **No extracted claims:** keep the completed audit summary visible, then show “No factual claims were extracted” with a note that the page may contain opinion, navigation-only content, or insufficient text.
+- **No sources:** keep the claim and verdict visible. Show “No specific sources were returned for this claim.” Do not invent citations.
+- **No score:** show the verification status and explain that there was not enough external evidence for an overall score.
+
+Empty illustrations are decorative and use `aria-hidden="true"`. The text remains complete without the image.
+
+## 8. Preserve the current product functions
+
+The prototype changes presentation, not behavior. Keep all current functions and data paths in the redesign:
+
+- accept an article URL in `#article-url`;
+- submit from `#search-button` or by pressing Enter;
+- call `POST /audit` with `{ "url": "..." }`;
+- show loading feedback while the audit runs;
+- display the trust score or the verification-status fallback;
+- display the overall explanation;
+- display the extracted headline;
+- display bias, misleading, and sensationalism checks;
+- display extracted claims and claim numbering;
+- display claim type, entities, source attribution, verification-required status, and evidence count;
+- display supported and unsupported detail lists;
+- display claim verdicts, including supported, partially supported, unsupported, contradicted, and unverified;
+- display supporting evidence sources and open-source links when returned;
+- show the no-claims, no-sources, and no-score states;
+- show backend errors, network errors, invalid input, and retry controls;
+- retain keyboard focus behavior, responsive layouts, reduced-motion behavior, and safe HTML escaping.
+
+Do not remove or rename the existing API fields during the visual prototype. If the markup changes, keep the existing data normalization fallbacks for `llm_score`, `trust_score`, `score`, `trustScore`, `extracted_claims`, `claims`, `headline_analysis`, and `headlineAnalysis`.
+
+## 9. Decoration and material treatment
 
 ### Paper texture
 
@@ -225,7 +293,7 @@ Use a subtle CSS noise layer or a small local texture asset on the page backgrou
 
 Prefer a small custom icon set based on press marks, arrows, stars, lines, and quotation marks. Icons must have text labels when they communicate state. Avoid emoji as UI decoration.
 
-## 9. Motion
+## 10. Motion
 
 Motion should feel like paper being filed or ink settling, not a software dashboard animating every component.
 
@@ -234,10 +302,10 @@ Motion should feel like paper being filed or ink settling, not a software dashbo
 - Results: score placard appears first; claim sections follow in a 40–70ms stagger, capped at 280ms total.
 - Expand source notes: use a 160ms height/opacity transition with no bounce.
 - Hover: change border, underline, or ink tone; avoid scale transforms.
-- Focus: use a 2px `yellow-300` ring with 3px offset.
+- Focus: use a 2px `focus-ink` ring with 3px offset. Test it against every paper, ink, and image surface.
 - `prefers-reduced-motion: reduce`: remove stagger, sweeps, and transitions while retaining state changes.
 
-## 10. Responsive behavior
+## 11. Responsive behavior
 
 - At widths below 42rem, reorder to masthead → search → score → headline → claims → sources → excerpt.
 - Keep the score number and verdict together; never split them across horizontal scrolling.
@@ -246,7 +314,7 @@ Motion should feel like paper being filed or ink settling, not a software dashbo
 - Keep the frame’s inner padding at least 1rem on mobile.
 - Do not hide explanatory evidence to make the mobile version look cleaner; collapse it behind explicit disclosure instead.
 
-## 11. Accessibility and content rules
+## 12. Accessibility and content rules
 
 - Use semantic headings in the same order as the reading sequence.
 - Status colors always include text labels and, where useful, a shape or rule difference.
@@ -257,7 +325,7 @@ Motion should feel like paper being filed or ink settling, not a software dashbo
 - Keep body measure between 45–75 characters where possible.
 - Use a plain-language explanation beside every score or verdict.
 
-## 12. Implementation tokens
+## 13. Implementation tokens
 
 ```css
 :root {
@@ -266,13 +334,14 @@ Motion should feel like paper being filed or ink settling, not a software dashbo
   --paper-300: #b79d73;
   --ink-900: #171512;
   --ink-700: #39332a;
-  --ink-500: #716656;
+  --ink-500: #5e5141;
   --night-900: #111313;
   --night-800: #1b1b19;
   --oxblood-700: #702f2b;
   --oxblood-500: #9b4a3f;
   --olive-700: #4f5a3d;
   --yellow-300: #c9a44c;
+  --focus-ink: #6b4d0e;
 
   --edition-max: 84rem;
   --edition-gutter: clamp(1rem, 3vw, 3rem);
@@ -281,10 +350,23 @@ Motion should feel like paper being filed or ink settling, not a software dashbo
   --display-leading: 0.9;
   --reading-leading: 1.55;
   --editorial-unit: 0.5rem;
+  --utility-min-size: 0.75rem;
 }
 ```
 
-## 13. Quality bar
+## 14. Prototype acceptance checks
+
+Before production review, test the prototype against the current UI with the same successful response, no-claims response, no-sources response, no-score response, invalid URL, backend error, network failure, and retry flow.
+
+- All current product functions listed in Section 8 still work.
+- `ink-500` and `focus-ink` pass contrast checks on every intended surface.
+- Utility text never renders below `0.75rem` or `12px`, with a line-height of at least `1.2`.
+- The page remains usable before, during, and after font loading.
+- Error and empty states provide a clear next action.
+- The score, verdict, claim text, explanation, and source links remain easier to scan than the decoration.
+- Keyboard, screen-reader, mobile, reduced-motion, slow-network, and font-disabled checks pass.
+
+## 15. Quality bar
 
 Before shipping a screen in this direction, verify:
 
