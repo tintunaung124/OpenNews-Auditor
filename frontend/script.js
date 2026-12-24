@@ -959,6 +959,15 @@ document.addEventListener("DOMContentLoaded", function () {
         return formatLabel(status || "NOT_ANALYZED");
     }
 
+    // The model may return several types in one string, such as "POLICY|PERSON".
+    function formatClaimTypeV2(type) {
+        return String(type || "Fact")
+            .split("|")
+            .filter(function (part) { return part.trim() !== ""; })
+            .map(formatLabel)
+            .join(", ");
+    }
+
     function statusClassV2(status) {
         return status.toLowerCase().replace(/_/g, "-");
     }
@@ -981,7 +990,7 @@ document.addEventListener("DOMContentLoaded", function () {
                     const evidenceType = source.evidence_type || "Evidence";
                     const link = source.url || "";
                     const linkHtml = link
-                        ? `<a href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">Open source</a>`
+                        ? `<a href="${escapeHtml(link)}" target="_blank" rel="noopener noreferrer">Open source<span class="visually-hidden">: ${escapeHtml(title)} (opens in a new tab)</span></a>`
                         : "";
 
                     return `
@@ -1021,10 +1030,10 @@ document.addEventListener("DOMContentLoaded", function () {
                     <span class="claim-number">Claim ${index + 1}</span>
                     <span class="verdict verdict-${statusClassV2(status)}">${escapeHtml(formatStatusLabelV2(status))}</span>
                 </div>
-                <p class="claim-text">${escapeHtml(cleanText(claim.claim || "No claim text available."))}</p>
+                <h3 class="claim-text">${escapeHtml(cleanText(claim.claim || "No claim text available."))}</h3>
                 <div class="claim-summary">
                     <span>${escapeHtml(String(evidenceCount))} source${evidenceCount === 1 ? "" : "s"}</span>
-                    <span>${escapeHtml(formatLabel(claim.type || "Fact"))}</span>
+                    <span>${escapeHtml(formatClaimTypeV2(claim.type))}</span>
                 </div>
                 <div class="claim-explanation">
                     <h4>Why this result</h4>
@@ -1102,6 +1111,7 @@ document.addEventListener("DOMContentLoaded", function () {
                     <div><strong>${counts.SUPPORTED}</strong><span>supported</span></div>
                     <div><strong>${counts.PARTIALLY_SUPPORTED}</strong><span>partially supported</span></div>
                     <div><strong>${counts.UNSUPPORTED}</strong><span>unsupported</span></div>
+                    <div><strong>${counts.CONTRADICTED}</strong><span>contradicted</span></div>
                     <div><strong>${counts.UNVERIFIED}</strong><span>unverified</span></div>
                     <div><strong>${verifiedCount}</strong><span>verified claims</span></div>
                     ${sourceMetric}
@@ -1122,7 +1132,25 @@ document.addEventListener("DOMContentLoaded", function () {
         articleUrl.focus();
     }
 
+    function formatElapsed(milliseconds) {
+        const seconds = Math.floor(milliseconds / 1000);
+        return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+    }
+
+    // aria-disabled (not disabled) keeps keyboard focus on the button during an audit.
+    function setAuditRunning(running) {
+        auditRunning = running;
+        searchButton.setAttribute("aria-disabled", String(running));
+        searchButton.textContent = running ? "Auditing…" : "Begin audit";
+    }
+
+    let auditRunning = false;
+
     async function runAuditV2() {
+        if (auditRunning) {
+            return;
+        }
+
         const urlInput = articleUrl.value.trim();
 
         if (!urlInput) {
@@ -1136,9 +1164,17 @@ document.addEventListener("DOMContentLoaded", function () {
                 <div>
                     <h2>Analyzing article</h2>
                     <p>Extracting claims and checking independent evidence. This may take a few minutes.</p>
+                    <p class="loading-elapsed" aria-hidden="true">Elapsed <span data-elapsed>0:00</span></p>
                 </div>
             </div>
         `;
+
+        setAuditRunning(true);
+        const startedAt = Date.now();
+        const elapsedLabel = resultDiv.querySelector("[data-elapsed]");
+        const elapsedTimer = setInterval(function () {
+            elapsedLabel.textContent = formatElapsed(Date.now() - startedAt);
+        }, 1000);
 
         try {
             const response = await fetch("/audit", {
@@ -1198,6 +1234,9 @@ document.addEventListener("DOMContentLoaded", function () {
                     ? `The audit request failed: ${error.message}`
                     : "The audit service is unavailable. Check your connection and try again."
             );
+        } finally {
+            clearInterval(elapsedTimer);
+            setAuditRunning(false);
         }
     }
 
