@@ -4,8 +4,12 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="theme-color" content="#171512">
+    <meta name="theme-color" content="#0c0b0a">
     <title>OpenNews Auditor | Edition desk</title>
+    <link rel="icon" href="/static/art/emblem-red.svg" type="image/svg+xml">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=League+Gothic&family=Oswald:wght@400;500;600&family=Source+Serif+4:wght@400;600;700&display=swap">
     <link rel="stylesheet" href="/static/style.css">
     <script src="/static/script.js" defer></script>
 </head>
@@ -13,48 +17,49 @@
 <body>
     <main class="edition" aria-labelledby="masthead-title">
         <header class="masthead">
-            <div class="masthead-meta">
-                <span>OpenNews desk</span>
-                <span>Edition 01</span>
-                <span>Fact-checking report</span>
+            <div class="masthead-title">
+                <p class="masthead-creed">We read the claim.<br>We check the source.<br>You make the call.</p>
+                <img class="masthead-emblem" src="/static/art/emblem.svg" alt="" width="420" height="190">
+                <h1 id="masthead-title">
+                    <span class="visually-hidden">OpenNews Auditor</span>
+                    <!-- textLength keeps the wordmark inside the frame even with a fallback font. -->
+                    <svg class="wordmark" viewBox="0 0 1000 300" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+                        <defs>
+                            <filter id="ink-wear" x="0" y="0" width="100%" height="100%">
+                                <feTurbulence type="fractalNoise" baseFrequency=".09 .3" numOctaves="4" seed="8" result="noise"/>
+                                <feColorMatrix in="noise" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 14 -9.5" result="wear"/>
+                                <feComposite in="SourceGraphic" in2="wear" operator="out"/>
+                            </filter>
+                        </defs>
+                        <text x="0" y="298" textLength="1000" lengthAdjust="spacingAndGlyphs" filter="url(#ink-wear)">OPENNEWS</text>
+                    </svg>
+                    <span class="wordmark-sub" aria-hidden="true">Auditor</span>
+                </h1>
             </div>
-            <div class="masthead-row">
-                <div>
-                    <p class="eyebrow">Independent evidence, plainly filed</p>
-                    <h1 id="masthead-title">OpenNews Auditor</h1>
-                </div>
-                <div class="masthead-mark" aria-hidden="true"><span>O</span><span>N</span></div>
+            <div class="masthead-alert">
+                <p class="alert-title">Every claim in the light</p>
+                <p>Paste a news link. We extract its claims and check them against external sources.</p>
             </div>
-            <div class="masthead-rule" aria-hidden="true"></div>
-            <p class="masthead-note">Paste a news article URL. We extract its claims and check them against external sources.</p>
+            <div class="masthead-signal art" aria-hidden="true"></div>
         </header>
 
-        <section class="assignment" aria-labelledby="assignment-title">
-            <div class="section-kicker"><span>01</span><span>Assignment desk</span></div>
-            <div class="assignment-copy">
-                <h2 id="assignment-title">File an article for review</h2>
-                <p>Start with the original article link. The report keeps the headline, claims, verdicts, and evidence together.</p>
-            </div>
-            <label class="url-label" for="article-url">Article URL</label>
-            <div class="search-box">
-                <input type="url" id="article-url" placeholder="https://news.example.com/article" autocomplete="url">
-                <button id="search-button" type="button">Begin audit <span aria-hidden="true">→</span></button>
-            </div>
-            <p class="field-note">Use a full article URL. Analysis can take a few minutes.</p>
-        </section>
-
         <div class="edition-grid">
-            <aside class="desk-note ruled-panel">
-                <div class="section-kicker"><span>Field note</span><span aria-hidden="true">✦</span></div>
-                <h2>Read the evidence before the mood.</h2>
-                <p>Headlines can make a claim feel settled before the sources do. The report separates the two.</p>
-                <div class="mini-rule" aria-hidden="true"></div>
-                <p class="mono-note">A calm report is a useful report.</p>
-            </aside>
+            <section class="assignment" aria-labelledby="assignment-title">
+                <div class="assignment-art art" aria-hidden="true"></div>
+                <div class="assignment-body">
+                    <h2 id="assignment-title">File an article for review</h2>
+                    <p>The report keeps the headline, claims, verdicts, and evidence together.</p>
+                    <label class="url-label" for="article-url">Article URL</label>
+                    <div class="search-box">
+                        <input type="url" id="article-url" placeholder="https://news.example.com/article" autocomplete="url" aria-describedby="url-note">
+                        <button id="search-button" type="button">Begin audit</button>
+                    </div>
+                    <p class="field-note" id="url-note">Use a full article URL. Analysis can take a few minutes.</p>
+                </div>
+            </section>
 
             <section id="result" class="report-area" aria-live="polite">
                 <div class="state-card empty-state-card">
-                    <div class="halftone-mark" aria-hidden="true">✦</div>
                     <div>
                         <span class="section-label">Awaiting a filing</span>
                         <h2>Ready for an article</h2>
@@ -63,20 +68,33 @@
                 </div>
             </section>
 
-            <aside class="issue-note dark-panel">
-                <div class="section-kicker"><span>Desk standard</span><span aria-hidden="true">◎</span></div>
-                <h2>Trust is shown, not assumed.</h2>
-                <ul>
-                    <li>Claims stay attached to their sources.</li>
-                    <li>Unverified is different from false.</li>
-                    <li>Every result explains its limits.</li>
-                </ul>
+            <aside class="desk-note paper-panel">
+                <p class="gazette"><span aria-hidden="true">★</span> Evidence Gazette <span aria-hidden="true">★</span></p>
+                <h2>Read the evidence before the mood.</h2>
+                <p>Headlines can make a claim feel settled before the sources do. The report separates the two.</p>
+                <div class="desk-art art" aria-hidden="true"></div>
+            </aside>
+
+            <aside class="open-question art">
+                <h2>The open question</h2>
+                <p>Unverified is different from false.</p>
+            </aside>
+
+            <aside class="emblem-note paper-panel">
+                <h2>Trust is shown, not assumed</h2>
+                <img src="/static/art/emblem-ink.svg" alt="" width="460" height="220">
+                <p>Claims stay attached to their sources.</p>
+            </aside>
+
+            <aside class="limits-note">
+                <h2>A calm report is a <em>useful</em> report.</h2>
+                <p>Every result explains its limits.</p>
             </aside>
         </div>
 
         <footer class="edition-footer">
             <span>OpenNews Auditor</span>
-            <span>Evidence desk / public edition</span>
+            <img src="/static/art/emblem-red.svg" alt="" width="420" height="190">
             <span>Not a substitute for judgment.</span>
         </footer>
     </main>

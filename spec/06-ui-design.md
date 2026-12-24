@@ -14,6 +14,17 @@ This specification defines the visual system for the OpenNews Auditor redesign. 
 
 The product is a fact-checking instrument. The visual language may feel collectible and memorable, but the evidence must remain faster to scan than the decoration is to admire.
 
+## 0. Poster revision (current direction)
+
+The prototype now leans further toward the noir poster reference. Where this section conflicts with a later one, this section wins. Sections 8 (product functions) and 12 (accessibility) are unchanged.
+
+- **Palette:** `paper-100` `#C6A97C` (kraft page), `paper-200` `#B9996A`, `paper-300` `#D8C298` (text on dark, input fill), `ink-900` `#0C0B0A`, `ink-500` `#3D3022`, `night-800` `#171411`, `oxblood-700` `#5C1613`, `oxblood-500` `#C8493B` (rules and focus on dark), `olive-700` `#2F3A1C`.
+- **Type:** Anton for the wordmark and score, League Gothic for headings, Oswald for labels, Source Serif 4 for reading text. The mono face is retired.
+- **Color use:** oxblood is also the primary action and poster accent. Verdicts stay distinguishable by text label and by stamp style: filled, outlined, or dashed.
+- **Layout:** worn wordmark, oxblood notice, and searchlight panel on top; a three-column poster mosaic around the URL form; the report at full width below. DOM order puts the form and report before the decorative panels, which is also the mobile order.
+- **Artwork:** original scenes in `frontend/art/`: a reporter in a fedora, a night city, and a winged pen nib. Batman, the bat emblem, and other protected reference imagery remain excluded.
+- **Performance:** scenes are pre-rendered WebP because live SVG noise filters painted late.
+
 ## 1. Reference study
 
 ### Shared patterns
