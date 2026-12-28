@@ -112,7 +112,8 @@ MAX_DOWNLOAD_WORKERS = 12
 MAX_ANALYZED_CHARACTERS = 8000
 MAX_CLAIMS = 5
 MAX_SOURCES_PER_CLAIM = 3
-MAX_EXCERPT_CHARACTERS = 900
+MAX_EXCERPT_CHARACTERS = 750
+MINIMUM_CLAIM_MATCH = 0.25  # share of a claim's words an excerpt must contain
 MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
 SCREENSHOT_TIMEOUT = 60  # reading a picture takes longer than text
 MINIMUM_SCREENSHOT_TEXT_LENGTH = 30
@@ -140,6 +141,7 @@ OLD_EVIDENCE_REASON = (
     "may describe an earlier event. This does not mean the claim is false."
 )
 DEFAULT_PORTS = {"http": 80, "https": 443}
+MSN_ARTICLE_PATTERN = re.compile(r"/ar-(AA\w+)")
 WORD_PATTERN = re.compile(r"[\w'-]+")
 
 # Common words that add nothing to a search query.
@@ -1251,6 +1253,34 @@ def _publisher_name(metadata: Any, article: dict[str, Any], evidence_url: str, f
     return host.removeprefix("www.") or "External publisher"
 
 
+def _msn_article_evidence(article_id: str, article: dict[str, Any]) -> dict[str, Any] | None:
+    """Read an MSN copy of an article; MSN pages load their text from this separate address."""
+    response = _get_public_page(f"https://assets.msn.com/content/view/v2/Detail/en-us/{article_id}")
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict):
+        return None
+    text = BeautifulSoup(data.get("body") or "", "html.parser").get_text("\n", strip=True)
+    if len(text) < MINIMUM_EVIDENCE_TEXT_LENGTH:
+        return None
+
+    # Credit the publisher that wrote the article, not MSN.
+    msn_url = str(article.get("url", ""))
+    original_url = str(data.get("sourceHref") or "")
+    evidence_url = original_url if _is_publisher_url(original_url) else msn_url
+    return {
+        "title": str(data.get("title") or article.get("title", "")),
+        "description": article.get("description", ""),
+        "url": evidence_url,
+        "final_url": evidence_url,
+        "source": str((data.get("provider") or {}).get("name") or "MSN"),
+        "published": data.get("publishedDateTime") or article.get("published") or "",
+        "text": text[:MAX_ARTICLE_CHARACTERS],
+        "evidence_type": "Full external article",
+        "provider": article.get("provider", ""),
+    }
+
+
 def build_article_evidence(
     article: dict[str, Any],
 ) -> dict[str, Any] | None:
@@ -1269,6 +1299,11 @@ def build_article_evidence(
         return None
 
     try:
+        msn_article = MSN_ARTICLE_PATTERN.search(publisher_url)
+        if msn_article and _hostname(publisher_url).endswith("msn.com"):
+            with timed_stage("msn_download", url=publisher_url):
+                return _msn_article_evidence(msn_article[1], {**article, "url": publisher_url})
+
         with timed_stage("evidence_download", url=publisher_url):
             response = _get_public_page(publisher_url)
             response.raise_for_status()
@@ -1359,7 +1394,6 @@ def collect_evidence(
 
     evidence: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
-    seen_domains: set[str] = set()
     for article in articles:
         item = evidence_cache.get(normalize_url(str(article.get("url", ""))))
         if not item:
@@ -1380,12 +1414,7 @@ def collect_evidence(
         if _looks_like_same_article(item, original_article, evidence):
             continue
 
-        domain = _hostname(resolved_url).removeprefix("www.")
-        if domain in seen_domains:
-            continue
-
         seen_urls |= item_urls
-        seen_domains.add(domain)
         evidence.append(item)
 
     return evidence
@@ -1409,13 +1438,21 @@ def _best_excerpt(text: str, claim_text: str) -> tuple[int, str]:
 
 
 def _most_relevant(evidence: list[dict[str, Any]], claim_text: str) -> list[dict[str, Any]]:
-    """Keep the sources that match the claim best, each with one short excerpt."""
+    """Choose the sources that match a claim best, one per publisher, each with a short excerpt."""
+    claim_words = set(re.findall(r"\w+", claim_text.casefold())) - QUERY_STOP_WORDS
+    # Word counts say little for short claims and for languages written without spaces.
+    needed = len(claim_words) * MINIMUM_CLAIM_MATCH if len(claim_words) > 3 else 0
     ranked = []
     for item in evidence:
         matches, excerpt = _best_excerpt(item.get("text", ""), claim_text)
-        ranked.append((matches, {**item, "excerpt": excerpt}))
+        if matches >= needed:
+            ranked.append((matches, {**item, "excerpt": excerpt}))
     ranked.sort(key=lambda pair: -pair[0])
-    return [item for _, item in ranked[:MAX_SOURCES_PER_CLAIM]]
+
+    chosen: dict[str, dict[str, Any]] = {}
+    for _, item in ranked:
+        chosen.setdefault(_publisher_key(item.get("url", "")) or item.get("source", ""), item)
+    return list(chosen.values())[:MAX_SOURCES_PER_CLAIM]
 
 
 def _parse_date(text: str) -> date | None:
@@ -1430,30 +1467,34 @@ def _parse_date(text: str) -> date | None:
         return None
 
 
-def _is_old(item: dict[str, Any], article_date: str) -> bool:
-    """Tell whether a source was published well before the audited article."""
+def _days_before(item: dict[str, Any], article_date: str) -> int:
+    """Return how many days before the audited article a source was published, or 0 if unknown."""
     published = _parse_date(str(item.get("published") or ""))
     audited = _parse_date(article_date)
-    return bool(published and audited and (audited - published).days > OLD_EVIDENCE_DAYS)
+    return max(0, (audited - published).days) if published and audited else 0
 
 
-def _contradicted_only_by_old_evidence(
-    reason: str, evidence: list[dict[str, Any]], article_date: str
+def _only_old_sources(
+    used: Any, evidence: list[dict[str, Any]], article_date: str
 ) -> bool:
-    """Check the dates of the sources a reason names, or of every source if it names none."""
-    named = [item for item in evidence if item.get("source") and item["source"] in reason]
-    return all(_is_old(item, article_date) for item in named or evidence)
+    """Check the dates of the sources the AI says it used, or of all of them if it does not say."""
+    numbers = {str(number) for number in used} if isinstance(used, list) else set()
+    chosen = [item for number, item in enumerate(evidence, start=1) if str(number) in numbers]
+    return all(_days_before(item, article_date) > OLD_EVIDENCE_DAYS for item in chosen or evidence)
 
 
-def build_claim_evidence_text(claims: list[dict[str, Any]]) -> str:
+def build_claim_evidence_text(claims: list[dict[str, Any]], article_date: str = "") -> str:
     """List each claim with the excerpts found for it."""
     sections = []
     for index, claim in enumerate(claims, start=1):
-        sources = "\n".join(
-            f"- {item.get('source', '')} | {item.get('title', '')} | "
-            f"Published: {item.get('published') or 'unknown'}\n  {item['excerpt']}"
-            for item in claim["_evidence"]
-        )
+        sources = ""
+        for number, item in enumerate(claim["_evidence"], start=1):
+            days = _days_before(item, article_date)
+            age = f" ({days} days before the claims)" if days > OLD_EVIDENCE_DAYS else ""
+            sources += (
+                f"[{number}] {item.get('source', '')} | {item.get('title', '')} | "
+                f"Published: {item.get('published') or 'unknown'}{age}\n{item['excerpt']}\n"
+            )
         sections.append(f"CLAIM {index}: {claim['claim']}\nEVIDENCE:\n{sources}")
     return "\n\n".join(sections)
 
@@ -1471,6 +1512,7 @@ CONTRADICTED: it directly conflicts with the claim.
 UNSUPPORTED: it is about the same event but does not establish the claim.
 UNVERIFIED: there is not enough usable evidence to decide.
 Missing evidence never means a claim is false.
+A missing detail, or a different forecast or estimate, is not a contradiction.
 
 DATES
 The claims were published on {article_date or "an unknown date"}. Today is {datetime.now(timezone.utc).date().isoformat()}.
@@ -1485,7 +1527,7 @@ claim, naming the publisher. For PARTIALLY_SUPPORTED, say what is confirmed and 
 For CONTRADICTED, say what conflicts.
 
 Return ONLY valid JSON with one entry for every claim:
-{{"verifications": [{{"claim_index": 1, "status": "SUPPORTED", "reason": "..."}}]}}
+{{"verifications": [{{"claim_index": 1, "status": "SUPPORTED", "sources_used": [1], "reason": "..."}}]}}
 
 {claims_text}
 """
@@ -1538,7 +1580,7 @@ def _ask_for_verdicts(claims: list[dict[str, Any]], article_date: str) -> dict[i
     try:
         with timed_stage("ai_verification", claims=len(claims)):
             raw = ask_ai(
-                build_verification_prompt(build_claim_evidence_text(claims), article_date),
+                build_verification_prompt(build_claim_evidence_text(claims, article_date), article_date),
                 purpose="claim verification",
             )
         verifications = _items_from_json(extract_json(raw), "verifications")
@@ -1572,7 +1614,9 @@ def _claim_verdict(
         return "UNVERIFIED", AI_NO_VERDICT_REASON
 
     status = str(verification.get("status", "UNVERIFIED")).upper().strip()
-    if status == "CONTRADICTED" and _contradicted_only_by_old_evidence(reason, evidence, article_date):
+    if status == "CONTRADICTED" and _only_old_sources(
+        verification.get("sources_used"), evidence, article_date
+    ):
         return "UNVERIFIED", OLD_EVIDENCE_REASON
     return (status if status in ALLOWED_STATUSES else "UNVERIFIED"), reason
 
@@ -1583,22 +1627,17 @@ def verify_claims(
     original_article: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Search for independent evidence and verify only claims with evidence."""
-    evidence_cache: dict[str, dict[str, Any] | None] = {}
     with timed_stage("search_all"), ThreadPoolExecutor(max_workers=max(1, len(claims))) as executor:
         found = list(executor.map(lambda claim: search_news(claim, original_url=original_url), claims))
+    # An article found for one claim often covers the others too, so all claims share them.
     with timed_stage("download_all"):
-        _download_evidence(
-            [article for articles in found for article in articles],
-            _submitted_urls(original_url, original_article),
-            evidence_cache,
-        )
-
-    prepared_claims = []
-    for claim, articles in zip(claims, found):
         evidence = collect_evidence(
-            articles, original_url, original_article, evidence_cache=evidence_cache,
+            [article for articles in found for article in articles], original_url, original_article,
         )
-        prepared_claims.append({**claim, "_evidence": _most_relevant(evidence, claim["claim"])})
+    logging.info("Usable independent full-text sources: %s", len(evidence))
+    prepared_claims = [
+        {**claim, "_evidence": _most_relevant(evidence, claim["claim"])} for claim in claims
+    ]
 
     # Only claims with actual external article text are sent to the verifier.
     # This prevents the model from generating verdicts from the claim alone.
