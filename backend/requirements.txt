@@ -8,3 +8,4 @@ groq
 pydantic
 google-genai
 huggingface-hub
+tld

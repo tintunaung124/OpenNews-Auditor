@@ -8,7 +8,9 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from time import perf_counter
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
@@ -17,12 +19,17 @@ import requests
 import trafilatura
 import uvicorn
 from bs4 import BeautifulSoup
+from bs4.dammit import EncodingDetector
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from groq import Groq
 from pydantic import BaseModel
+from requests.adapters import HTTPAdapter
+from tld import get_tld
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 try:
     from google import genai
@@ -93,6 +100,12 @@ DEFAULT_TIMEOUT = 7
 GOOGLE_NEWS_TIMEOUT = 6
 MAX_NEWS_RESULTS = 5  # keep each claim bounded and avoid long audit runs
 MAX_QUERY_PARTS = 8
+MAX_QUERY_ENTITIES = 4  # leaves room for words that say what happened
+MAX_ARTICLE_CHARACTERS = 30000
+MAX_EVIDENCE_CHARACTERS = 2500
+EVIDENCE_PASSAGE_SENTENCES = 3
+MAX_AUDITS_PER_VISITOR = 5
+MAX_AUDITS_PER_DAY = 20
 MINIMUM_EVIDENCE_COVERAGE = 0.50
 MINIMUM_EVIDENCE_TEXT_LENGTH = 400
 ORIGINAL_TITLE_DUPLICATE_THRESHOLD = 0.90
@@ -102,6 +115,13 @@ ARTICLE_DUPLICATE_TEXT_OVERLAP = 0.45
 VERIFICATION_BATCH_SIZE = 3
 
 PRIVATE_URL_ERROR = "Local or private network URLs cannot be audited."
+AI_UNAVAILABLE_ERROR = (
+    "The AI services are unavailable or over their usage limit. Please try again later."
+)
+AI_NO_VERDICT_REASON = (
+    "The AI service could not check this claim, so there is no verdict. "
+    "This does not mean the claim is false."
+)
 DEFAULT_PORTS = {"http": 80, "https": 443}
 WORD_PATTERN = re.compile(r"[\w'-]+")
 
@@ -150,10 +170,10 @@ ALLOWED_STATUSES = {
     "UNVERIFIED",
 }
 
+# UNSUPPORTED means nothing was found either way, so it does not affect the score.
 STATUS_SCORES = {
     "SUPPORTED": 100,
     "PARTIALLY_SUPPORTED": 65,
-    "UNSUPPORTED": 25,
     "CONTRADICTED": 0,
 }
 
@@ -225,6 +245,51 @@ class ArticleRequest(BaseModel):
     url: str
 
 
+class AIUnavailableError(RuntimeError):
+    """No configured AI provider could answer."""
+
+
+class UsageLimitError(RuntimeError):
+    """The daily audit limit has been reached."""
+
+
+class DailyAuditLimit:
+    """Count audits per visitor and in total, starting again each day (UTC)."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._day = None
+        self._counts: Counter[str] = Counter()
+
+    def take(self, visitor: str) -> None:
+        """Use one audit, or raise UsageLimitError when none are left."""
+        today = datetime.now(timezone.utc).date()
+        with self._lock:
+            if today != self._day:
+                self._day = today
+                self._counts.clear()
+            if self._counts[visitor] >= MAX_AUDITS_PER_VISITOR:
+                raise UsageLimitError(
+                    f"You have used your {MAX_AUDITS_PER_VISITOR} audits for today. "
+                    "Please come back tomorrow."
+                )
+            if self._counts.total() >= MAX_AUDITS_PER_DAY:
+                raise UsageLimitError(
+                    "This site has reached its audit limit for today. Please come back tomorrow."
+                )
+            self._counts[visitor] += 1
+
+
+audit_limit = DailyAuditLimit()
+
+
+def _visitor_address(request: Request) -> str | None:
+    """Return the visitor's address on the hosted site, or None when run locally."""
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    # Cloudflare sets this header itself, so visitors cannot fake it.
+    return request.headers.get("cf-connecting-ip") or forwarded or None
+
+
 def clean_json_markdown(text: str) -> str:
     """Remove Markdown code fences around JSON."""
     if not text:
@@ -245,7 +310,8 @@ def extract_json(text: str) -> Any:
     except json.JSONDecodeError:
         pass
 
-    for opening, closing in [("{", "}"), ("[", "]")]:
+    # Try the bracket that opens first, so a list is not mistaken for its only item.
+    for opening, closing in sorted([("{", "}"), ("[", "]")], key=lambda pair: cleaned.find(pair[0])):
         start = cleaned.find(opening)
         end = cleaned.rfind(closing)
 
@@ -325,14 +391,24 @@ def ask_ai(prompt: str, purpose: str = "AI analysis") -> str:
             errors.append(f"{name}: {error}")
             logging.warning("%s failed: %s", name, error)
 
-    raise RuntimeError(
+    raise AIUnavailableError(
         f"All AI providers failed for {purpose}. Errors: {' | '.join(errors)}"
     )
 
 
 def _hostname(url: str) -> str:
     """Return the lowercase host of a URL, or an empty string."""
-    return (urlparse(url).hostname or "").lower()
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _publisher_key(url: str) -> str:
+    """Name the site behind a URL, so bbc.com and www.bbc.co.uk both give "bbc"."""
+    host = _hostname(url)
+    parts = get_tld(f"http://{host}", as_object=True, fail_silently=True) if host else None
+    return parts.domain if parts else host
 
 
 def validate_public_http_url(url: str) -> str:
@@ -357,13 +433,66 @@ def validate_public_http_url(url: str) -> str:
     return url.strip()
 
 
+class _PublicOnlyConnection:
+    """Refuse a connection to a private address before any request is sent.
+
+    Checking the connected address covers names that point to private
+    addresses, as well as every redirect.
+    """
+
+    def _new_conn(self):
+        connection = super()._new_conn()
+        address = ipaddress.ip_address(connection.getpeername()[0])
+        address = getattr(address, "ipv4_mapped", None) or address
+        if not address.is_global:
+            connection.close()
+            raise ValueError(PRIVATE_URL_ERROR)
+        return connection
+
+
+class _PublicHTTPConnection(_PublicOnlyConnection, HTTPConnection):
+    pass
+
+
+class _PublicHTTPSConnection(_PublicOnlyConnection, HTTPSConnection):
+    pass
+
+
+class _PublicHTTPPool(HTTPConnectionPool):
+    ConnectionCls = _PublicHTTPConnection
+
+
+class _PublicHTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = _PublicHTTPSConnection
+
+
+class _PublicOnlyAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            "http": _PublicHTTPPool, "https": _PublicHTTPSPool,
+        }
+
+
+def _get_public_page(url: str, timeout: int = DEFAULT_TIMEOUT) -> requests.Response:
+    """Download a page from the public internet and work out its text encoding."""
+    with requests.Session() as session:
+        session.mount("http://", _PublicOnlyAdapter())
+        session.mount("https://", _PublicOnlyAdapter())
+        response = session.get(url, headers=DEFAULT_HEADERS, timeout=timeout)
+
+    # Without a charset header, requests assumes Latin-1 and garbles UTF-8 pages.
+    if "charset" not in response.headers.get("Content-Type", "").lower():
+        declared = EncodingDetector.find_declared_encoding(response.content, is_html=True)
+        response.encoding = declared or "utf-8"
+    return response
+
+
 def fetch_url(url: str) -> str:
     """Download the submitted article page."""
     url = validate_public_http_url(url)
     try:
-        response = requests.get(
-            url, headers=DEFAULT_HEADERS, timeout=DEFAULT_TIMEOUT, allow_redirects=True,
-        )
+        response = _get_public_page(url)
         response.raise_for_status()
         # Do not return content from a redirect into a local/private URL.
         if validate_public_http_url(response.url) != response.url:
@@ -420,7 +549,18 @@ def _canonical_link(html: str, base_url: str) -> str:
     tag = BeautifulSoup(html, "html.parser").select_one('link[rel="canonical"]')
     if not tag or not tag.get("href"):
         return ""
-    return urljoin(base_url, tag["href"].strip())
+    try:
+        return urljoin(base_url, tag["href"].strip())
+    except ValueError:
+        return ""
+
+
+def _published_date(html: str) -> str:
+    """Return the publication date (YYYY-MM-DD) from the page, if it has one."""
+    try:
+        return getattr(trafilatura.extract_metadata(html), "date", None) or ""
+    except Exception:
+        return ""
 
 
 def fetch_article(url: str) -> dict[str, str]:
@@ -436,6 +576,7 @@ def fetch_article(url: str) -> dict[str, str]:
         return {
             "text": extract_article_text(html),
             "headline": extract_headline(html),
+            "published": _published_date(html),
             "url": url,
             "canonical_url": canonical_url,
         }
@@ -446,6 +587,17 @@ def _items_from_json(data: Any, key: str) -> Any:
     if isinstance(data, dict):
         return data.get(key, [])
     return data if isinstance(data, list) else []
+
+
+def _clean_claims(items: Any) -> list[dict[str, Any]]:
+    """Keep usable claims; the AI may return plain sentences instead of objects."""
+    claims = []
+    for item in items if isinstance(items, list) else []:
+        claim = item if isinstance(item, dict) else {"claim": item}
+        text = claim.get("claim")
+        if isinstance(text, str) and text.strip():
+            claims.append(claim)
+    return claims
 
 
 def extract_claims(article_text: str) -> list[dict[str, Any]]:
@@ -486,18 +638,27 @@ Use this exact format:
 
 ARTICLE:
 
-{article_text[:30000]}
+{article_text[:MAX_ARTICLE_CHARACTERS]}
 """
 
     try:
         with timed_stage("claim_extraction"):
             raw = ask_ai(prompt, purpose="claim extraction")
 
-        claims = _items_from_json(extract_json(raw), "claims")
-        return claims[:10] if isinstance(claims, list) else []
+        return _clean_claims(_items_from_json(extract_json(raw), "claims"))[:10]
+    except AIUnavailableError:
+        raise
     except Exception as error:
         logging.error("Claim extraction error: %s", error)
         raise RuntimeError("Could not extract factual claims from the article.")
+
+
+def _exclude_original_site(original_url: str) -> str:
+    """Return a search filter that leaves out the submitted article's website."""
+    host = _hostname(original_url).removeprefix("www.")
+    if "." in host and not host.endswith("google.com"):
+        return f" -site:{host}"
+    return ""
 
 
 def generate_search_query(
@@ -515,6 +676,8 @@ def generate_search_query(
 
     entities = claim.get("entities", [])
     for entity in entities if isinstance(entities, list) else []:
+        if len(parts) >= MAX_QUERY_ENTITIES:
+            break
         if not isinstance(entity, str):
             continue
         entity = re.sub(r"\s+", " ", entity).strip(" \t\r\n.,!?;:")
@@ -537,10 +700,7 @@ def generate_search_query(
 
     # Keep the query concise; overly long queries can suppress useful results.
     query = " ".join(parts[:MAX_QUERY_PARTS])
-    original_host = _hostname(original_url).removeprefix("www.")
-    if "." in original_host and not original_host.endswith("google.com"):
-        query += f" -site:{original_host}"
-    return query.strip()
+    return (query + _exclude_original_site(original_url)).strip()
 
 
 def _parse_rss_articles(response_content: bytes, provider: str) -> list[dict[str, Any]]:
@@ -679,6 +839,8 @@ def search_news(
     if not merged:
         words = [word for word in WORD_PATTERN.findall(claim_text) if len(word) > 3]
         broad_query = " ".join(words[:7])
+        if broad_query:
+            broad_query += _exclude_original_site(original_url)
         if broad_query and broad_query.casefold() != query.casefold():
             with timed_stage("rss_search_retry", query=broad_query):
                 bing_results, google_results = _search_rss_feeds(broad_query)
@@ -721,8 +883,11 @@ def _embedded_target_url(url: str) -> str | None:
 
 
 def _long_words(text: str) -> set[str]:
-    """Return the distinct words longer than three characters."""
-    return {word.casefold() for word in WORD_PATTERN.findall(text) if len(word) > 3}
+    """Return the distinct words longer than three characters.
+
+    Hyphens separate words here, because URLs join title words with them.
+    """
+    return {word.casefold() for word in re.findall(r"[^\W_]+", text) if len(word) > 3}
 
 
 def _decode_embedded_url_text(text: str) -> str:
@@ -750,7 +915,9 @@ def _publisher_url_from_tags(page: BeautifulSoup, base_url: str) -> str | None:
 
 
 def _publisher_url_from_page_data(page_html: str, title_words: set[str]) -> str | None:
-    """Find a URL in the page data whose path resembles the expected title."""
+    """Find the URL in the page data whose path best resembles the expected title."""
+    best_url = None
+    best_overlap = 0.0
     for candidate in re.findall(
         r"(?i)(?:https?:)?//[^\s\"'<>\\]+", _decode_embedded_url_text(page_html)
     ):
@@ -765,9 +932,10 @@ def _publisher_url_from_page_data(page_html: str, title_words: set[str]) -> str 
             continue
         # Never select an arbitrary external URL: the path must match the title.
         url_words = _long_words(urlparse(candidate).path)
-        if title_words and len(title_words & url_words) / len(title_words) >= 0.25:
-            return candidate
-    return None
+        overlap = len(title_words & url_words) / max(1, len(title_words))
+        if overlap >= 0.25 and overlap > best_overlap:
+            best_overlap, best_url = overlap, candidate
+    return best_url
 
 
 def _publisher_url_from_anchors(
@@ -802,7 +970,7 @@ def resolve_publisher_url(url: str, expected_title: str = "") -> str | None:
         if embedded:
             return validate_public_http_url(embedded)
 
-        response = requests.get(url, headers=DEFAULT_HEADERS, timeout=4, allow_redirects=True)
+        response = _get_public_page(url, timeout=4)
         response.raise_for_status()
         final_url = response.url
         if not _is_search_wrapper_host(_hostname(final_url)):
@@ -917,10 +1085,7 @@ def build_article_evidence(
 
     try:
         with timed_stage("evidence_download", url=publisher_url):
-            response = requests.get(
-                publisher_url, headers=DEFAULT_HEADERS, timeout=DEFAULT_TIMEOUT,
-                allow_redirects=True,
-            )
+            response = _get_public_page(publisher_url)
             response.raise_for_status()
             final_url = validate_public_http_url(response.url)
             if _is_search_wrapper_host(_hostname(final_url)):
@@ -959,8 +1124,8 @@ def build_article_evidence(
                 "url": evidence_url,
                 "final_url": final_url,
                 "source": _publisher_name(metadata, article, evidence_url, final_url),
-                "published": article.get("published", ""),
-                "text": text[:12000],
+                "published": article.get("published") or getattr(metadata, "date", None) or "",
+                "text": text[:MAX_ARTICLE_CHARACTERS],
                 "evidence_type": "Full external article",
                 "provider": article.get("provider", ""),
             }
@@ -979,6 +1144,7 @@ def collect_evidence(
     if evidence_cache is None:
         evidence_cache = {}
 
+    original_publisher = _publisher_key(original_url)
     original_urls = {normalize_url(original_url)}
     for key in ("url", "canonical_url"):
         normalized = normalize_url(str((original_article or {}).get(key, "")))
@@ -1019,6 +1185,9 @@ def collect_evidence(
         if item_urls & original_urls:
             logging.info("Skipping the submitted article after resolving redirects: %s", resolved_url)
             continue
+        if original_publisher in {_publisher_key(resolved_url), _publisher_key(item.get("final_url", ""))}:
+            logging.info("Skipping another article from the submitted article's publisher: %s", resolved_url)
+            continue
         if item_urls & seen_urls:
             continue
 
@@ -1037,6 +1206,30 @@ def collect_evidence(
     return evidence
 
 
+def _relevant_passages(text: str, claim_text: str) -> str:
+    """Return the parts of an article that share the most words with the claim."""
+    if len(text) <= MAX_EVIDENCE_CHARACTERS:
+        return text
+
+    sentences = [part.strip() for part in re.split(r"\n+|(?<=[.!?])\s+", text) if part.strip()]
+    passages = [
+        " ".join(sentences[start:start + EVIDENCE_PASSAGE_SENTENCES])
+        for start in range(0, len(sentences), EVIDENCE_PASSAGE_SENTENCES)
+    ]
+    claim_words = set(re.findall(r"\w+", claim_text.casefold())) - QUERY_STOP_WORDS
+    matches = [len(claim_words & set(re.findall(r"\w+", passage.casefold()))) for passage in passages]
+
+    # The opening says what the article is about, so it is always kept.
+    ranked = sorted(range(1, len(passages)), key=lambda index: -matches[index])
+    chosen = {0: passages[0][:MAX_EVIDENCE_CHARACTERS]}
+    remaining = MAX_EVIDENCE_CHARACTERS - len(chosen[0])
+    for index in ranked:
+        if len(passages[index]) <= remaining:
+            chosen[index] = passages[index]
+            remaining -= len(passages[index])
+    return "\n[...]\n".join(chosen[index] for index in sorted(chosen))
+
+
 def build_claim_evidence_text(
     claims: list[dict[str, Any]]
 ) -> str:
@@ -1052,13 +1245,13 @@ Publisher: {item.get('source', '')}
 Title: {item.get('title', '')}
 Published: {item.get('published', '')}
 URL: {item.get('url', '')}
-Full article content:
-{item.get('text', '')[:2500]}
+Most relevant parts of the article:
+{_relevant_passages(item.get('text', ''), claim.get('claim', ''))}
 """
             for evidence_index, item in enumerate(claim.get("_evidence", []), start=1)
         ]
         evidence_text = (
-            "\\n".join(evidence_sections)
+            "\n".join(evidence_sections)
             or "No usable full-text external evidence was found."
         )
 
@@ -1078,11 +1271,12 @@ Independent external evidence:
 """
         )
 
-    return "\\n".join(sections)
+    return "\n".join(sections)
 
 
 def build_verification_prompt(
-    claims_text: str
+    claims_text: str,
+    article_date: str = "",
 ) -> str:
     """Create the detailed claim verification prompt."""
     return f"""
@@ -1118,7 +1312,7 @@ IMPORTANT RULES:
 
 6. Lack of evidence does NOT automatically mean false.
 
-7. A Google News or Bing RSS headline/snippet alone is NOT evidence; use only the retrieved full article text.
+7. A Google News or Bing RSS headline/snippet alone is NOT evidence; use only the retrieved article text.
 
 8. Do not treat the submitted article, a copied/syndicated version of it, or repeated versions of the same report as independent corroboration.
 
@@ -1150,6 +1344,30 @@ IMPORTANT RULES:
 
 19. For UNVERIFIED claims, explain that the available evidence
     was insufficient and do not call the claim false.
+
+DATES:
+
+The claims come from an article published on: {article_date or "unknown date"}
+Today is: {datetime.now(timezone.utc).date().isoformat()}
+
+20. Words such as "Tuesday" or "last week" in a claim are relative to
+    the date the claims were published.
+
+21. Before using evidence, check its "Published" date and make sure it
+    describes the same event as the claim. An earlier attempt, a
+    previous year, or a similar event is a different event, and it
+    can neither support nor contradict the claim.
+
+22. Evidence published before the claimed event happened cannot
+    contradict it. For example, a report that a launch was cancelled
+    on Monday does not contradict a launch on Tuesday.
+
+23. If all the evidence is about a different event, use UNVERIFIED.
+
+SEPARATE CLAIMS:
+
+24. Judge each claim using ONLY the evidence listed under that claim.
+    Never use or mention evidence listed under another claim.
 
 Return ONLY valid JSON.
 
@@ -1186,11 +1404,15 @@ def normalize_url(url: str) -> str:
     """Normalize URLs for comparison while preserving meaningful query IDs."""
     if not url:
         return ""
-    parsed = urlparse(url.strip())
+    try:
+        parsed = urlparse(url.strip())
+        port = parsed.port
+    except ValueError:
+        return ""
     scheme = parsed.scheme.lower()
     netloc = (parsed.hostname or "").lower().removeprefix("www.")
-    if parsed.port and parsed.port != DEFAULT_PORTS.get(scheme):
-        netloc = f"{netloc}:{parsed.port}"
+    if port and port != DEFAULT_PORTS.get(scheme):
+        netloc = f"{netloc}:{port}"
 
     path = re.sub(r"/+", "/", parsed.path or "/").rstrip("/")
     # Treat common AMP URL variants as the same publisher article.
@@ -1203,14 +1425,28 @@ def normalize_url(url: str) -> str:
     return urlunparse((scheme or "https", netloc, path, "", urlencode(query, doseq=True), ""))
 
 
-def _verify_batch(batch: list[tuple[int, dict[str, Any]]]) -> dict[int, dict[str, Any]]:
+def _cites_another_claim(
+    reason: str, claim: dict[str, Any], batch: list[tuple[int, dict[str, Any]]]
+) -> bool:
+    """Tell whether a reason names a publisher that only another claim's evidence has."""
+    own = {item.get("source", "") for item in claim["_evidence"]}
+    others = {item.get("source", "") for _, other in batch for item in other["_evidence"]} - own
+    # Names inside the claim's own sources, such as "Space" in "Space Daily", do not count.
+    for name in own:
+        reason = reason.replace(name, "") if name else reason
+    return any(name and re.search(rf"\b{re.escape(name)}\b", reason) for name in others)
+
+
+def _verify_batch(
+    batch: list[tuple[int, dict[str, Any]]], article_date: str
+) -> dict[int, dict[str, Any]]:
     """Ask the AI to verify one batch; returns verdicts by claim number."""
     first, last = batch[0][0], batch[-1][0]
     claims_text = build_claim_evidence_text([claim for _, claim in batch])
     try:
         with timed_stage("ai_verification", claims=f"{first}-{last}"):
             raw = ask_ai(
-                build_verification_prompt(claims_text),
+                build_verification_prompt(claims_text, article_date),
                 purpose=f"batch claim verification ({first}-{last})",
             )
         verifications = _items_from_json(extract_json(raw), "verifications")
@@ -1219,7 +1455,7 @@ def _verify_batch(batch: list[tuple[int, dict[str, Any]]]) -> dict[int, dict[str
         return {}
 
     results: dict[int, dict[str, Any]] = {}
-    for item in verifications:
+    for item in verifications if isinstance(verifications, list) else []:
         if not isinstance(item, dict):
             continue
         try:
@@ -1228,6 +1464,12 @@ def _verify_batch(batch: list[tuple[int, dict[str, Any]]]) -> dict[int, dict[str
             continue
         if 1 <= position <= len(batch):
             results[batch[position - 1][0]] = item
+
+    for index, claim in batch:
+        if index in results and _cites_another_claim(str(results[index].get("reason", "")), claim, batch):
+            logging.warning("Claim %s used another claim's evidence. Checking it alone.", index)
+            del results[index]
+            results.update(_verify_batch([(index, claim)], article_date))
     return results
 
 
@@ -1243,7 +1485,7 @@ def _claim_verdict(
 
     reason = str(verification.get("reason", "")).strip()
     if not reason:
-        return "UNVERIFIED", "The retrieved evidence was not sufficient to produce a reliable verdict."
+        return "UNVERIFIED", AI_NO_VERDICT_REASON
 
     status = str(verification.get("status", "UNVERIFIED")).upper().strip()
     return (status if status in ALLOWED_STATUSES else "UNVERIFIED"), reason
@@ -1274,10 +1516,11 @@ def verify_claims(
         (index, claim) for index, claim in enumerate(prepared_claims, start=1)
         if claim["_evidence"]
     ]
+    article_date = (original_article or {}).get("published", "")
     verifications: dict[int, dict[str, Any]] = {}
     for start in range(0, len(evidence_claims), VERIFICATION_BATCH_SIZE):
         verifications.update(
-            _verify_batch(evidence_claims[start:start + VERIFICATION_BATCH_SIZE])
+            _verify_batch(evidence_claims[start:start + VERIFICATION_BATCH_SIZE], article_date)
         )
 
     for index, claim in enumerate(prepared_claims, start=1):
@@ -1328,6 +1571,17 @@ def calculate_score(
 
     weighted_total = sum(score * weight for score, weight in scored_claims)
     return round(weighted_total / sum(weight for _, weight in scored_claims), 1)
+
+
+def _audit_status(score: float | None, claims: list[dict[str, Any]]) -> str:
+    """Say whether the audit was scored and, if not, what prevented it."""
+    if score is not None:
+        return "SCORED"
+    missed = sum(claim.get("verification_reason") == AI_NO_VERDICT_REASON for claim in claims)
+    scored = sum(claim.get("verification_result") in STATUS_SCORES for claim in claims)
+    if missed and (scored + missed) / len(claims) >= MINIMUM_EVIDENCE_COVERAGE:
+        return "AI_UNAVAILABLE"
+    return "INSUFFICIENT_EVIDENCE"
 
 
 def _default_headline_analysis(headline: str, reason: str) -> dict[str, Any]:
@@ -1442,6 +1696,11 @@ def generate_explanation(
         f"{unverified} could not be verified."
     )
 
+    if _audit_status(score, claims) == "AI_UNAVAILABLE":
+        return (
+            "The system could not calculate a trust score because the AI services "
+            f"did not check enough of the claims. Please try again later. {summary}"
+        )
     if score is None:
         return (
             "The system could not calculate a trust score because "
@@ -1458,6 +1717,8 @@ Do not say that an UNVERIFIED claim is false.
 
 Explain that the trust score reflects how well the independently
 checkable claims were supported by the available external evidence.
+
+Unsupported and unverified claims do not affect the trust score.
 
 The detailed explanation for each individual claim is displayed
 separately, so summarize the overall result without repeating
@@ -1485,7 +1746,7 @@ Return only the explanation.
         )
 
 
-def audit_article(url: str) -> dict[str, Any]:
+def audit_article(url: str, visitor: str | None = None) -> dict[str, Any]:
     """Run the complete article auditing pipeline."""
     audit_started = perf_counter()
     logging.info("Starting article audit using bounded RSS search (no DuckDuckGo/Bing HTML scraping).")
@@ -1495,6 +1756,9 @@ def audit_article(url: str) -> dict[str, Any]:
     headline = article["headline"]
     logging.info("Article text length: %s characters.", len(article_text))
 
+    # Counted here so a page that cannot be opened does not use up an audit.
+    if visitor:
+        audit_limit.take(visitor)
     claims = extract_claims(article_text)
     logging.info("Claims extracted: %s.", len(claims))
     if not claims:
@@ -1517,7 +1781,7 @@ def audit_article(url: str) -> dict[str, Any]:
         "url": url,
         "headline": headline,
         "trust_score": score,
-        "verification_status": "SCORED" if score is not None else "INSUFFICIENT_EVIDENCE",
+        "verification_status": _audit_status(score, verified_claims),
         "explanation": explanation,
         "headline_analysis": headline_analysis,
         "extracted_claims": verified_claims,
@@ -1526,13 +1790,19 @@ def audit_article(url: str) -> dict[str, Any]:
 
 
 @app.post("/audit")
-def audit(request: ArticleRequest) -> dict[str, Any]:
+def audit(request: ArticleRequest, http_request: Request) -> dict[str, Any]:
     """FastAPI endpoint used by the frontend."""
     try:
-        return audit_article(request.url)
+        return audit_article(request.url, _visitor_address(http_request))
     except ValueError as error:
         logging.warning("Invalid audit request: %s", error)
         raise HTTPException(status_code=400, detail=str(error))
+    except UsageLimitError as error:
+        logging.warning("Audit limit reached: %s", error)
+        raise HTTPException(status_code=429, detail=str(error))
+    except AIUnavailableError as error:
+        logging.error("%s", error)
+        raise HTTPException(status_code=503, detail=AI_UNAVAILABLE_ERROR)
     except Exception as error:
         logging.exception("Audit endpoint error")
         raise HTTPException(status_code=500, detail=f"Article analysis failed: {error}")

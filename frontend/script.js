@@ -8,7 +8,7 @@ const VERDICT_MEANINGS = {
     PARTIALLY_SUPPORTED: "Independent sources confirm only part of this claim.",
     UNSUPPORTED: "The sources found do not back up this claim.",
     CONTRADICTED: "Independent sources disagree with this claim.",
-    UNVERIFIED: "There was not enough evidence to check this claim. That does not make it false."
+    UNVERIFIED: "This claim could not be checked. That does not make it false."
 };
 const CLEAR_HEADLINE_STATUSES = ["NO_CLEAR_INDICATORS", "LOW", "NOT_ANALYZED"];
 
@@ -211,12 +211,14 @@ function renderSummary(score, claims, verificationStatus, explanation) {
         .map(([status, count]) => `<span class="verdict ${verdictClass(status)}">${count} ${formatLabel(status)}</span>`)
         .join("");
     const verdictsHtml = verdicts
-        ? `<div class="summary-verdicts"><span>${claims.length} claim${claims.length === 1 ? "" : "s"} checked:</span>${verdicts}</div>`
+        ? `<div class="summary-verdicts"><span>${claims.length} claim${claims.length === 1 ? "" : "s"} found:</span>${verdicts}</div>`
         : "";
 
     const scoreHtml = score !== null
         ? `<div class="summary-score-value">${score}<span>/100</span></div><p class="summary-score-label">Trust score</p>`
-        : `<p class="summary-status">Insufficient evidence for an overall trust score</p><p class="summary-score-label">${escapeHtml(verificationStatus || "Audit completed")}</p>`;
+        : `<p class="summary-status">${verificationStatus === "AI_UNAVAILABLE"
+            ? "No trust score: the AI services were unavailable"
+            : "Insufficient evidence for an overall trust score"}</p>`;
 
     return `
         <section class="result-card summary-card" aria-labelledby="summary-title">
