@@ -6,9 +6,9 @@ import logging
 import os
 import re
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from threading import Lock
@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunp
 import requests
 import trafilatura
 import uvicorn
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, SoupStrainer
 from bs4.dammit import EncodingDetector
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, UploadFile
@@ -31,6 +31,7 @@ from requests.adapters import HTTPAdapter
 from tld import get_tld
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.util import create_urllib3_context
 
 try:
     from google import genai
@@ -49,8 +50,21 @@ logging.basicConfig(
     format="%(levelname)s: %(message)s"
 )
 
+
+class ShortLinkFormatter(logging.Formatter):
+    """Cut very long web addresses, so the log stays readable."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return re.sub(r"(https?://\S{90})\S+", r"\1...", super().format(record))
+
+
+for handler in logging.getLogger().handlers:
+    handler.setFormatter(ShortLinkFormatter("%(levelname)s: %(message)s"))
+
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("google_genai").setLevel(logging.ERROR)
+logging.getLogger("watchfiles").setLevel(logging.WARNING)
 
 
 @contextmanager
@@ -82,6 +96,9 @@ GROQ_MODEL = "openai/gpt-oss-120b"
 GEMINI_MODEL = "gemini-3.6-flash"
 HF_MODEL = "openai/gpt-oss-120b"
 GEMINI_TIMEOUT = 20
+# The Gemini models that read screenshots and the seconds each one gets. The first is
+# the fastest, and the second takes over when the first is busy or over its limit.
+SCREENSHOT_READERS = (("gemini-3.5-flash-lite", 20), (GEMINI_MODEL, 40))
 MAX_GROQ_WAIT = 60  # a longer wait means the daily limit is used up
 
 
@@ -101,12 +118,15 @@ DEFAULT_HEADERS = {
 }
 
 DEFAULT_TIMEOUT = 7
-GOOGLE_NEWS_TIMEOUT = 6
+NEWS_SEARCH_TIMEOUT = 6
 MAX_NEWS_RESULTS = 5  # keep each claim bounded and avoid long audit runs
-MAX_QUERY_PARTS = 8
-MAX_QUERY_ENTITIES = 4  # leaves room for words that say what happened
+MAX_SEARCH_WORDS = 5
 MAX_ARTICLE_CHARACTERS = 30000
 MAX_DOWNLOAD_WORKERS = 12
+# Seconds to wait for the next page before leaving out the ones still missing. Until
+# most pages are in, wait longer, because everything takes longer on a slow server.
+MAX_WAIT_FOR_LAST_PAGES = 5
+MAX_WAIT_FOR_FIRST_PAGES = 30
 # These keep a whole audit under about 7,000 tokens, because Groq's free plan
 # allows 8,000 tokens a minute.
 MAX_ANALYZED_CHARACTERS = 8000
@@ -115,9 +135,7 @@ MAX_SOURCES_PER_CLAIM = 3
 MAX_EXCERPT_CHARACTERS = 750
 MINIMUM_CLAIM_MATCH = 0.25  # share of a claim's words an excerpt must contain
 MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
-SCREENSHOT_TIMEOUT = 60  # reading a picture takes longer than text
 MINIMUM_SCREENSHOT_TEXT_LENGTH = 30
-SCREENSHOT_RETRY_DELAYS = (3, 8)  # seconds to wait when Gemini is overloaded
 MAX_AUDITS_PER_VISITOR = 5
 MAX_AUDITS_PER_DAY = 20
 MAX_SAVED_AUDITS = 100
@@ -264,6 +282,11 @@ class ArticleRequest(BaseModel):
     url: str
 
 
+# Trafilatura and BeautifulSoup read pages with lxml, which can crash the whole server
+# when two threads use it at the same moment (lxml bug GH#594).
+LXML_LOCK = Lock()
+
+
 class AIUnavailableError(RuntimeError):
     """No configured AI provider could answer."""
 
@@ -407,23 +430,78 @@ def _clean_ai_result(result: str | None, name: str) -> str:
     return clean_json_markdown(result)
 
 
+def _json_object(**fields: Any) -> dict[str, Any]:
+    """Describe a JSON object that has exactly these fields."""
+    return {
+        "type": "object", "properties": fields,
+        "required": list(fields), "additionalProperties": False,
+    }
+
+
+def _json_list(item: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "array", "items": item}
+
+
+def _json_choice(*choices: str) -> dict[str, Any]:
+    return {"type": "string", "enum": list(choices)}
+
+
+JSON_TEXT = {"type": "string"}
+# The exact shape of each answer. Without it, one missing bracket loses a whole audit.
+ANSWER_SCHEMAS = {
+    "claims and headline": _json_object(
+        claims=_json_list(_json_object(
+            claim=JSON_TEXT, type=JSON_TEXT, entities=_json_list(JSON_TEXT), search=JSON_TEXT,
+            evidence_in_article=JSON_TEXT, source_attribution=JSON_TEXT,
+        )),
+        headline_analysis=_json_object(
+            bias=_json_object(
+                status=_json_choice("NO_CLEAR_INDICATORS", "POTENTIAL_BIAS"), reason=JSON_TEXT),
+            misleading=_json_object(
+                status=_json_choice("NO_CLEAR_INDICATORS", "POTENTIALLY_MISLEADING"), reason=JSON_TEXT),
+            sensationalism=_json_object(
+                status=_json_choice("LOW", "MODERATE", "HIGH"), reason=JSON_TEXT),
+        ),
+    ),
+    "claim verification": _json_object(
+        verifications=_json_list(_json_object(
+            claim_index={"type": "integer"},
+            status=_json_choice(*sorted(ALLOWED_STATUSES)),
+            sources_used=_json_list({"type": "integer"}),
+            reason=JSON_TEXT,
+        )),
+    ),
+}
+
+
 def ask_groq(prompt: str, purpose: str = "AI analysis") -> str:
-    """Send a prompt to Groq."""
-    return _chat_completion(groq_client, "Groq", GROQ_MODEL, prompt, purpose, reasoning_effort="low")
+    """Send a prompt to Groq, which must answer in the shape listed for this purpose."""
+    options: dict[str, Any] = {"reasoning_effort": "low"}
+    if purpose in ANSWER_SCHEMAS:
+        options["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "strict": True, "schema": ANSWER_SCHEMAS[purpose]},
+        }
+    return _chat_completion(groq_client, "Groq", GROQ_MODEL, prompt, purpose, **options)
 
 
 def ask_gemini(
-    prompt: Any, purpose: str = "AI analysis", timeout: int = GEMINI_TIMEOUT
+    prompt: Any,
+    purpose: str = "AI analysis",
+    model: str = GEMINI_MODEL,
+    timeout: int = GEMINI_TIMEOUT,
+    **config: Any,
 ) -> str:
     """Send Gemini text, or a list that also contains an image, giving up when it is slow."""
     if not gemini_client:
         raise RuntimeError("Gemini is not configured.")
 
     response = gemini_client.models.generate_content(
-        model=GEMINI_MODEL,
+        model=model,
         contents=prompt,
         config=genai_types.GenerateContentConfig(
             http_options=genai_types.HttpOptions(timeout=timeout * 1000),  # milliseconds
+            **config,
         ),
     )
     usage = response.usage_metadata
@@ -566,9 +644,20 @@ class _PublicHTTPSPool(HTTPSConnectionPool):
     ConnectionCls = _PublicHTTPSConnection
 
 
+# Reading the list of trusted certificates takes about 0.3 seconds of computing time,
+# so every download shares one copy instead of reading it again.
+TRUSTED_CERTIFICATES = create_urllib3_context()
+TRUSTED_CERTIFICATES.load_verify_locations(requests.certs.where())
+
+
 class _PublicOnlyAdapter(HTTPAdapter):
+    def cert_verify(self, conn: Any, url: str, verify: Any, cert: Any) -> None:
+        """Skip reading the default list again; certificates are still required and checked."""
+        if verify is not True:
+            super().cert_verify(conn, url, verify, cert)
+
     def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
-        super().init_poolmanager(*args, **kwargs)
+        super().init_poolmanager(*args, ssl_context=TRUSTED_CERTIFICATES, **kwargs)
         self.poolmanager.pool_classes_by_scheme = {
             "http": _PublicHTTPPool, "https": _PublicHTTPSPool,
         }
@@ -602,10 +691,16 @@ def fetch_url(url: str) -> str:
         raise RuntimeError(f"Could not access article URL: {error}") from error
 
 
+def _page_metadata(html: str) -> Any:
+    """Read what a page says about itself, such as its title, date and website name."""
+    with LXML_LOCK:
+        return trafilatura.extract_metadata(html)
+
+
 def extract_headline(html: str) -> str:
     """Read the headline from page metadata, falling back to the <title> tag."""
     try:
-        headline = getattr(trafilatura.extract_metadata(html), "title", None)
+        headline = getattr(_page_metadata(html), "title", None)
         if headline:
             return headline
     except Exception:
@@ -617,10 +712,11 @@ def extract_headline(html: str) -> str:
 
 def _extract_main_text(html: str) -> str:
     """Extract the main body text with Trafilatura."""
-    return trafilatura.extract(
-        html, include_comments=False, include_tables=False,
-        include_links=False, favor_precision=True,
-    ) or ""
+    with LXML_LOCK:
+        return trafilatura.extract(
+            html, include_comments=False, include_tables=False,
+            include_links=False, favor_precision=True,
+        ) or ""
 
 
 def fallback_extract_text(html: str) -> str:
@@ -646,7 +742,10 @@ def extract_article_text(html: str) -> str:
 
 def _canonical_link(html: str, base_url: str) -> str:
     """Return the page's absolute canonical link, or an empty string."""
-    tag = BeautifulSoup(html, "html.parser").select_one('link[rel="canonical"]')
+    # Reading only the link tags is much quicker than reading the whole page.
+    with LXML_LOCK:
+        links = BeautifulSoup(html, "lxml", parse_only=SoupStrainer("link"))
+    tag = links.select_one('link[rel="canonical"]')
     if not tag or not tag.get("href"):
         return ""
     try:
@@ -658,7 +757,7 @@ def _canonical_link(html: str, base_url: str) -> str:
 def _published_date(html: str) -> str:
     """Return the publication date (YYYY-MM-DD) from the page, if it has one."""
     try:
-        return getattr(trafilatura.extract_metadata(html), "date", None) or ""
+        return getattr(_page_metadata(html), "date", None) or ""
     except Exception:
         return ""
 
@@ -693,15 +792,39 @@ def _image_type(image: bytes) -> str:
     raise ValueError("Please upload a PNG, JPG or WebP picture.")
 
 
-def _ask_gemini_patiently(prompt: Any) -> str:
-    """Ask Gemini, trying again when it is overloaded, as no other provider reads images."""
-    for delay in SCREENSHOT_RETRY_DELAYS:
+def _ask_screenshot_readers(prompt: str, image: bytes, image_type: str) -> str:
+    """Ask each Gemini model that reads screenshots until one of them answers."""
+    errors = []
+    for model, timeout in SCREENSHOT_READERS:
         try:
-            return ask_gemini(prompt, "screenshot reading", SCREENSHOT_TIMEOUT)
-        except genai.errors.ServerError as error:
-            logging.warning("Gemini is overloaded. Trying again in %s seconds: %s", delay, error)
-            sleep(delay)
-    return ask_gemini(prompt, "screenshot reading", SCREENSHOT_TIMEOUT)
+            picture = genai_types.Part.from_bytes(data=image, mime_type=image_type)
+            return ask_gemini(
+                [picture, prompt], "screenshot reading", model, timeout,
+                # Copying text needs no thinking, which would only make it slower.
+                thinking_config=genai_types.ThinkingConfig(thinking_level="MINIMAL"),
+                response_mime_type="application/json",
+            )
+        except Exception as error:
+            errors.append(f"{model}: {error}")
+            logging.warning("%s could not read the screenshot: %s", model, error)
+    raise AIUnavailableError(f"No AI could read the screenshot. Errors: {' | '.join(errors)}")
+
+
+def _screenshot_date(text: str) -> str:
+    """Complete a date from a screenshot, which may be only "12-22" or have a Thai year."""
+    match = re.fullmatch(r"(?:(\d{4})-)?(\d\d-\d\d)", text)
+    if not match:
+        return ""
+    # It can already be tomorrow in other parts of the world.
+    latest = datetime.now(timezone.utc).date() + timedelta(days=1)
+    year = int(match[1] or latest.year)
+    if year > latest.year + 500:
+        year -= 543  # Thai years are 543 ahead
+    for candidate in [year] if match[1] else [year, year - 1]:
+        day = _parse_date(f"{candidate}-{match[2]}")
+        if day and day <= latest:
+            return day.isoformat()
+    return ""
 
 
 def read_screenshot(image: bytes, image_type: str) -> dict[str, str]:
@@ -724,17 +847,13 @@ Return ONLY valid JSON in this exact format:
   "headline": "The headline, otherwise empty string",
   "text": "The rest of the article text, otherwise empty string",
   "publisher_website": "Website of the news publisher named or shown in the image, such as bbc.com, otherwise empty string. Never a social network.",
-  "published": "Publication date as YYYY-MM-DD if it is shown, otherwise empty string"
+  "published": "Publication date as YYYY-MM-DD, or as MM-DD if the year is not shown. Work out times such as 3h or Yesterday from today's date. Empty string if no date or time is shown."
 }}
 
 If the image contains no news, return empty strings.
 """
-    try:
-        with timed_stage("screenshot_reading"):
-            picture = genai_types.Part.from_bytes(data=image, mime_type=image_type)
-            raw = _ask_gemini_patiently([picture, prompt])
-    except Exception as error:
-        raise AIUnavailableError(f"Gemini could not read the screenshot: {error}") from error
+    with timed_stage("screenshot_reading"):
+        raw = _ask_screenshot_readers(prompt, image, image_type)
 
     data = extract_json(raw)
     fields = data if isinstance(data, dict) else {}
@@ -755,7 +874,7 @@ If the image contains no news, return empty strings.
     return {
         "text": article_text,
         "headline": headline,
-        "published": published,
+        "published": _screenshot_date(published),
         "url": f"https://{host}" if get_tld(f"https://{host}", fail_silently=True) else "",
         "canonical_url": "",
     }
@@ -796,7 +915,7 @@ def _headline_analysis(headline: str, data: Any) -> dict[str, Any]:
 
 
 def analyze_article(
-    headline: str, article_text: str
+    headline: str, article_text: str, article_date: str = ""
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Use one AI call to extract the main claims and analyze the headline."""
     prompt = f"""
@@ -806,8 +925,10 @@ TASK 1: CLAIMS
 Pick the {MAX_CLAIMS} most important factual claims that can be checked against other news
 sources, or fewer if the article has fewer. Each claim must be one specific statement that
 makes sense on its own, with the names, places, dates and numbers the article gives.
-Skip opinions, predictions and questions. Add nothing that is not in the article, and do
-not judge whether a claim is true.
+Skip opinions, predictions and questions. Add nothing that is not in the article, such as
+a year it does not give, and do not judge whether a claim is true.
+For "search", choose 3 to 5 English keywords that headlines about this fact would contain,
+most important first: names, places and what happened. No numbers, dates or filler words.
 
 TASK 2: HEADLINE
 Compare the headline with the article. Look for bias, misleading presentation and
@@ -821,6 +942,7 @@ Use this exact format:
       "claim": "A specific factual statement",
       "type": "event|location|number|person|organization|policy|historical|other",
       "entities": ["important name"],
+      "search": "keywords",
       "evidence_in_article": "Where the article supports it, in under 15 words",
       "source_attribution": "Named source the article gives for it, or empty"
     }}
@@ -832,6 +954,7 @@ Use this exact format:
   }}
 }}
 
+PUBLISHED: {article_date or "unknown date"}
 HEADLINE: {headline or "(none)"}
 
 ARTICLE:
@@ -851,65 +974,26 @@ ARTICLE:
         raise RuntimeError("Could not extract factual claims from the article.")
 
 
-def _exclude_original_site(original_url: str) -> str:
-    """Return a search filter that leaves out the submitted article's website."""
-    host = _hostname(original_url).removeprefix("www.")
-    if "." in host and not host.endswith("google.com"):
-        return f" -site:{host}"
-    return ""
-
-
-def generate_search_query(
-    claim: dict[str, Any],
-    original_url: str = "",
-) -> str:
-    """Build a focused query from the claim, preferring named entities."""
-    claim_text = str(claim.get("claim", "")).strip()
-    if not claim_text:
-        return ""
-
-    parts: list[str] = []
-    used: set[str] = set()
-    entity_tokens: set[str] = set()
-
-    entities = claim.get("entities", [])
-    for entity in entities if isinstance(entities, list) else []:
-        if len(parts) >= MAX_QUERY_ENTITIES:
-            break
-        if not isinstance(entity, str):
-            continue
-        entity = re.sub(r"\s+", " ", entity).strip(" \t\r\n.,!?;:")
-        if entity and entity.casefold() not in used:
-            # Quoting multi-word entities helps search engines preserve names.
-            parts.append(f'"{entity}"' if " " in entity else entity)
-            used.add(entity.strip('"').casefold())
-            entity_tokens.update(word.casefold() for word in WORD_PATTERN.findall(entity))
-
-    for word in WORD_PATTERN.findall(claim_text):
-        word = word.strip("-'_")
-        key = word.casefold()
-        if len(word) < 3 or key in QUERY_STOP_WORDS or key in entity_tokens:
-            continue
-        if key not in used:
-            parts.append(word)
-            used.add(key)
-        if len(parts) >= MAX_QUERY_PARTS:
-            break
-
-    # Keep the query concise; overly long queries can suppress useful results.
-    query = " ".join(parts[:MAX_QUERY_PARTS])
-    return (query + _exclude_original_site(original_url)).strip()
+def _search_words(claim: dict[str, Any]) -> list[str]:
+    """Return the keywords to search for: the AI's choice, or else the claim's own words."""
+    text = str(claim.get("search") or claim.get("claim", ""))
+    words = [word.strip("-'") for word in WORD_PATTERN.findall(text)]
+    # Numbers and very common words make a news search find less.
+    return [
+        word for word in words
+        if len(word) > 1 and re.search(r"[^\W\d_]", word) and word.casefold() not in QUERY_STOP_WORDS
+    ][:MAX_SEARCH_WORDS]
 
 
 def _parse_rss_articles(response_content: bytes, provider: str) -> list[dict[str, Any]]:
     """Parse a news RSS response into normalized candidate records."""
     try:
-        soup = BeautifulSoup(response_content, "xml")
+        with LXML_LOCK:
+            soup = BeautifulSoup(response_content, "xml")
     except Exception as error:
         logging.warning("Could not parse %s RSS: %s", provider, error)
         return []
 
-    is_google = provider == "Google News"
     results: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in soup.find_all("item"):
@@ -919,6 +1003,9 @@ def _parse_rss_articles(response_content: bytes, provider: str) -> list[dict[str
             continue
 
         link = link_tag.get_text(strip=True)
+        # Bing wraps every link in its own address, which is different in each search.
+        if _is_search_wrapper_host(_hostname(link)):
+            link = _embedded_target_url(link) or link
         title = title_tag.get_text(" ", strip=True)
         if not link or not title or link in seen:
             continue
@@ -945,47 +1032,27 @@ def _parse_rss_articles(response_content: bytes, provider: str) -> list[dict[str
             "title": title,
             "description": description,
             "url": link,
-            "google_url": link if is_google else "",
             "source": source,
             "source_url": source_url,
             "published": published_tag.get_text(strip=True) if published_tag else "",
             "provider": provider,
-            "is_google_news_link": is_google,
         })
-        if len(results) >= MAX_NEWS_RESULTS:
-            break
     return results
 
 
-def _fetch_rss(endpoint: str, params: dict[str, str], provider: str) -> list[dict[str, Any]]:
-    """Request one RSS search; a failed request yields no results."""
+def fetch_bing_news(query: str) -> list[dict[str, Any]]:
+    """Search Bing News RSS; a failed search yields no results."""
+    # "en-WW" is worldwide. With a country, Bing leaves out most local news from elsewhere.
+    parameters = urlencode({"q": query, "format": "rss", "mkt": "en-WW"})
     try:
-        response = requests.get(
-            endpoint, params=params, headers=DEFAULT_HEADERS, timeout=GOOGLE_NEWS_TIMEOUT,
+        response = _get_public_page(
+            f"https://www.bing.com/news/search?{parameters}", NEWS_SEARCH_TIMEOUT
         )
         response.raise_for_status()
-        return _parse_rss_articles(response.content, provider)
-    except requests.RequestException as error:
-        logging.warning("%s RSS request failed: %s", provider, error)
+    except (requests.RequestException, ValueError) as error:
+        logging.warning("Bing News search failed: %s", error)
         return []
-
-
-def fetch_google_news(query: str) -> list[dict[str, Any]]:
-    """Search Google News RSS for candidate external reports."""
-    return _fetch_rss(
-        "https://news.google.com/rss/search",
-        {"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"},
-        "Google News",
-    )
-
-
-def fetch_bing_news(query: str) -> list[dict[str, Any]]:
-    """Search Bing News RSS, which often supplies publisher URLs directly."""
-    return _fetch_rss(
-        "https://www.bing.com/news/search",
-        {"q": query, "format": "rss", "setlang": "en-US", "cc": "US"},
-        "Bing News",
-    )
+    return _parse_rss_articles(response.content, "Bing News")
 
 
 def _add_new_articles(
@@ -1007,37 +1074,23 @@ def search_news(
     claim: dict[str, Any],
     original_url: str = "",
 ) -> list[dict[str, Any]]:
-    """Use bounded RSS searches; avoid slow/block-prone HTML search scraping."""
-    claim_text = str(claim.get("claim", "")).strip()
-    logging.info("Checking claim: %s", claim_text)
-    query = generate_search_query(claim, original_url)
-    if not query:
-        return []
-
-    merged: list[dict[str, Any]] = []
+    """Search Bing News with fewer and fewer keywords until it finds enough articles."""
+    words = _search_words(claim)
+    original_publisher = _publisher_key(original_url)
+    found: list[dict[str, Any]] = []
     seen: set[str] = set()
-    with timed_stage("rss_search", query=query):
-        _add_new_articles(merged, seen, fetch_bing_news(query))
+    while words and len(found) < ENOUGH_NEWS_RESULTS:
+        query = " ".join(words)
+        with timed_stage("news_search", query=query):
+            articles = fetch_bing_news(query)
+        _add_new_articles(found, seen, [
+            article for article in articles if _publisher_key(article["url"]) != original_publisher
+        ])
+        # One word too many can make Bing find nothing at all.
+        words = words[:-1] if len(words) > 2 else []
 
-    # Long queries often find little, so try simpler ones.
-    if len(merged) < ENOUGH_NEWS_RESULTS:
-        words = [word for word in WORD_PATTERN.findall(claim_text) if len(word) > 3]
-        key_words = [word for word in words if word.casefold() not in QUERY_STOP_WORDS]
-        simpler = {" ".join(words[:7]), " ".join(key_words[:5])} - {""}
-        simpler_queries = sorted(simpler, key=len, reverse=True)
-        with timed_stage("rss_search_simpler", queries=simpler_queries):
-            for simple_query in simpler_queries:
-                _add_new_articles(
-                    merged, seen, fetch_bing_news(simple_query + _exclude_original_site(original_url)),
-                )
-
-    # Google News comes last, because its links can rarely be opened by automated clients.
-    if not merged:
-        with timed_stage("rss_search_google", query=query):
-            _add_new_articles(merged, seen, fetch_google_news(query))
-
-    logging.info("Search results for this claim: %s", len(merged))
-    return merged
+    logging.info("Found %s articles for: %s", len(found), claim.get("claim", ""))
+    return found
 
 
 def _is_search_wrapper_host(host: str) -> bool:
@@ -1290,8 +1343,7 @@ def build_article_evidence(
         return None
 
     rss_title = str(article.get("title", ""))
-    with timed_stage("url_resolution", url=submitted_url):
-        publisher_url = resolve_publisher_url(submitted_url, expected_title=rss_title)
+    publisher_url = resolve_publisher_url(submitted_url, expected_title=rss_title)
     if not publisher_url:
         # Do not trigger multiple secondary search-engine requests for every
         # failed Google News URL. This was the main source of 10-minute audits.
@@ -1322,7 +1374,7 @@ def build_article_evidence(
                 logging.info("Skipping result with insufficient article text: %s", final_url)
                 return None
 
-            metadata = trafilatura.extract_metadata(html)
+            metadata = _page_metadata(html)
             title = getattr(metadata, "title", None) or article.get("title", "")
             # Search results can occasionally point to a similarly named but unrelated page.
             rss_title = str(article.get("title", "") or "").strip()
@@ -1349,7 +1401,7 @@ def build_article_evidence(
                 "evidence_type": "Full external article",
                 "provider": article.get("provider", ""),
             }
-    except (requests.RequestException, ValueError) as error:
+    except Exception as error:  # one odd page must not stop the whole audit
         logging.warning("Could not download evidence from %s: %s", publisher_url, error)
         return None
 
@@ -1366,16 +1418,33 @@ def _download_evidence(
     original_urls: set[str],
     evidence_cache: dict[str, dict[str, Any] | None],
 ) -> None:
-    """Download the articles that are not in the cache yet, all at the same time."""
+    """Download the articles that are not in the cache yet, leaving out pages that get stuck."""
     pending: dict[str, dict[str, Any]] = {}
     for article in articles:
         cache_key = normalize_url(str(article.get("url", "")))
         if cache_key and cache_key not in original_urls and cache_key not in evidence_cache:
             pending.setdefault(cache_key, article)
-    if pending:
-        with ThreadPoolExecutor(max_workers=min(MAX_DOWNLOAD_WORKERS, len(pending))) as executor:
-            results = executor.map(build_article_evidence, pending.values())
-            evidence_cache.update(zip(pending, results))
+    if not pending:
+        return
+
+    executor = ThreadPoolExecutor(max_workers=min(MAX_DOWNLOAD_WORKERS, len(pending)))
+    downloads = {
+        executor.submit(build_article_evidence, article): key for key, article in pending.items()
+    }
+    waiting = set(downloads)
+    while waiting:
+        most_are_in = len(waiting) <= len(downloads) / 2
+        finished, waiting = wait(
+            waiting,
+            timeout=MAX_WAIT_FOR_LAST_PAGES if most_are_in else MAX_WAIT_FOR_FIRST_PAGES,
+            return_when=FIRST_COMPLETED,
+        )
+        if not finished:
+            logging.warning("Left out %s pages that took too long.", len(waiting))
+            break
+        evidence_cache.update({downloads[download]: download.result() for download in finished})
+    # Without this, the audit would still wait for the stuck pages.
+    executor.shutdown(wait=False, cancel_futures=True)
 
 
 def collect_evidence(
@@ -1437,8 +1506,11 @@ def _best_excerpt(text: str, claim_text: str) -> tuple[int, str]:
     return best
 
 
-def _most_relevant(evidence: list[dict[str, Any]], claim_text: str) -> list[dict[str, Any]]:
+def _most_relevant(
+    evidence: list[dict[str, Any]], claim: dict[str, Any]
+) -> list[dict[str, Any]]:
     """Choose the sources that match a claim best, one per publisher, each with a short excerpt."""
+    claim_text = f"{claim['claim']} {claim.get('search') or ''}"
     claim_words = set(re.findall(r"\w+", claim_text.casefold())) - QUERY_STOP_WORDS
     # Word counts say little for short claims and for languages written without spaces.
     needed = len(claim_words) * MINIMUM_CLAIM_MATCH if len(claim_words) > 3 else 0
@@ -1508,7 +1580,7 @@ each claim, never your own knowledge and never evidence listed under another cla
 STATUSES
 SUPPORTED: the evidence directly confirms the main claim and its important details.
 PARTIALLY_SUPPORTED: it confirms some important parts but not all.
-CONTRADICTED: it directly conflicts with the claim.
+CONTRADICTED: it is about the same event, and it and the claim cannot both be true.
 UNSUPPORTED: it is about the same event but does not establish the claim.
 UNVERIFIED: there is not enough usable evidence to decide.
 Missing evidence never means a claim is false.
@@ -1627,8 +1699,10 @@ def verify_claims(
     original_article: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Search for independent evidence and verify only claims with evidence."""
-    with timed_stage("search_all"), ThreadPoolExecutor(max_workers=max(1, len(claims))) as executor:
-        found = list(executor.map(lambda claim: search_news(claim, original_url=original_url), claims))
+    # Reports about the same story are found by its headline too.
+    searches = claims + [{"claim": (original_article or {}).get("headline", "")}]
+    with timed_stage("search_all"), ThreadPoolExecutor(max_workers=len(searches)) as executor:
+        found = list(executor.map(lambda search: search_news(search, original_url=original_url), searches))
     # An article found for one claim often covers the others too, so all claims share them.
     with timed_stage("download_all"):
         evidence = collect_evidence(
@@ -1636,7 +1710,7 @@ def verify_claims(
         )
     logging.info("Usable independent full-text sources: %s", len(evidence))
     prepared_claims = [
-        {**claim, "_evidence": _most_relevant(evidence, claim["claim"])} for claim in claims
+        {**claim, "_evidence": _most_relevant(evidence, claim)} for claim in claims
     ]
 
     # Only claims with actual external article text are sent to the verifier.
@@ -1659,6 +1733,7 @@ def verify_claims(
     for index, claim in enumerate(prepared_claims, start=1):
         evidence = claim.pop("_evidence")
         status, reason = _claim_verdict(claim.pop("_verdict", {}), evidence, article_date)
+        logging.info("Claim %s: %s, %s sources: %s", index, status, len(evidence), claim["claim"])
         claim.update({
             "verification": {
                 "claim_index": index,
@@ -1800,7 +1875,9 @@ def _audit_content(article: dict[str, str]) -> dict[str, Any]:
     headline = article["headline"]
     logging.info("Article text length: %s characters.", len(article_text))
 
-    claims, headline_analysis = analyze_article(headline, article_text)
+    claims, headline_analysis = analyze_article(
+        headline, article_text, article.get("published", "")
+    )
     logging.info("Claims extracted: %s.", len(claims))
     if not claims:
         raise RuntimeError("No factual claims could be extracted from the article.")
