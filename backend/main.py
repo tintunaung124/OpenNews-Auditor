@@ -8,7 +8,8 @@ import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from threading import Lock
 from time import perf_counter, sleep
@@ -110,12 +111,14 @@ MAX_DOWNLOAD_WORKERS = 12
 # allows 8,000 tokens a minute.
 MAX_ANALYZED_CHARACTERS = 8000
 MAX_CLAIMS = 5
-MAX_SOURCES_PER_CLAIM = 2
-MAX_EXCERPT_CHARACTERS = 600
+MAX_SOURCES_PER_CLAIM = 3
+MAX_EXCERPT_CHARACTERS = 900
 MAX_AUDITS_PER_VISITOR = 5
 MAX_AUDITS_PER_DAY = 20
 MAX_SAVED_AUDITS = 100
 MINIMUM_EVIDENCE_COVERAGE = 0.50
+OLD_EVIDENCE_DAYS = 7  # older reports cannot contradict an article's claims
+ENOUGH_NEWS_RESULTS = 3
 MINIMUM_EVIDENCE_TEXT_LENGTH = 400
 ORIGINAL_TITLE_DUPLICATE_THRESHOLD = 0.90
 ARTICLE_DUPLICATE_TEXT_OVERLAP = 0.45
@@ -127,6 +130,10 @@ AI_UNAVAILABLE_ERROR = (
 AI_NO_VERDICT_REASON = (
     "The AI service could not check this claim, so there is no verdict. "
     "This does not mean the claim is false."
+)
+OLD_EVIDENCE_REASON = (
+    "The only sources that disagree were published well before this article, so they "
+    "may describe an earlier event. This does not mean the claim is false."
 )
 DEFAULT_PORTS = {"http": 80, "https": 443}
 WORD_PATTERN = re.compile(r"[\w'-]+")
@@ -894,14 +901,6 @@ def fetch_bing_news(query: str) -> list[dict[str, Any]]:
     )
 
 
-def _search_rss_feeds(query: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Query Bing News and Google News at the same time."""
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        bing_future = executor.submit(fetch_bing_news, query)
-        google_future = executor.submit(fetch_google_news, query)
-        return bing_future.result(), google_future.result()
-
-
 def _add_new_articles(
     merged: list[dict[str, Any]],
     seen: set[str],
@@ -928,32 +927,29 @@ def search_news(
     if not query:
         return []
 
-    with timed_stage("rss_search", query=query):
-        bing_results, google_results = _search_rss_feeds(query)
-
-    # Prefer Bing's publisher URLs. Google News is a backup, because some of its
-    # wrapper links cannot be resolved by automated clients.
     merged: list[dict[str, Any]] = []
     seen: set[str] = set()
-    _add_new_articles(merged, seen, bing_results)
-    if len(merged) < 3:
-        _add_new_articles(merged, seen, google_results)
+    with timed_stage("rss_search", query=query):
+        _add_new_articles(merged, seen, fetch_bing_news(query))
 
-    # Only retry once with a short, broad query when both RSS feeds are empty.
-    if not merged:
+    # Long queries often find little, so try simpler ones.
+    if len(merged) < ENOUGH_NEWS_RESULTS:
         words = [word for word in WORD_PATTERN.findall(claim_text) if len(word) > 3]
-        broad_query = " ".join(words[:7])
-        if broad_query:
-            broad_query += _exclude_original_site(original_url)
-        if broad_query and broad_query.casefold() != query.casefold():
-            with timed_stage("rss_search_retry", query=broad_query):
-                bing_results, google_results = _search_rss_feeds(broad_query)
-            _add_new_articles(merged, seen, bing_results + google_results)
+        key_words = [word for word in words if word.casefold() not in QUERY_STOP_WORDS]
+        simpler = {" ".join(words[:7]), " ".join(key_words[:5])} - {""}
+        simpler_queries = sorted(simpler, key=len, reverse=True)
+        with timed_stage("rss_search_simpler", queries=simpler_queries):
+            for simple_query in simpler_queries:
+                _add_new_articles(
+                    merged, seen, fetch_bing_news(simple_query + _exclude_original_site(original_url)),
+                )
 
-    logging.info(
-        "Bounded RSS search: Bing RSS=%s, Google RSS=%s, merged=%s; HTML search fallbacks disabled",
-        len(bing_results), len(google_results), len(merged),
-    )
+    # Google News comes last, because its links can rarely be opened by automated clients.
+    if not merged:
+        with timed_stage("rss_search_google", query=query):
+            _add_new_articles(merged, seen, fetch_google_news(query))
+
+    logging.info("Search results for this claim: %s", len(merged))
     return merged
 
 
@@ -1337,6 +1333,33 @@ def _most_relevant(evidence: list[dict[str, Any]], claim_text: str) -> list[dict
     return [item for _, item in ranked[:MAX_SOURCES_PER_CLAIM]]
 
 
+def _parse_date(text: str) -> date | None:
+    """Read a date written in ISO format or in the format RSS feeds use."""
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        pass
+    try:
+        return parsedate_to_datetime(text).date()
+    except ValueError:
+        return None
+
+
+def _is_old(item: dict[str, Any], article_date: str) -> bool:
+    """Tell whether a source was published well before the audited article."""
+    published = _parse_date(str(item.get("published") or ""))
+    audited = _parse_date(article_date)
+    return bool(published and audited and (audited - published).days > OLD_EVIDENCE_DAYS)
+
+
+def _contradicted_only_by_old_evidence(
+    reason: str, evidence: list[dict[str, Any]], article_date: str
+) -> bool:
+    """Check the dates of the sources a reason names, or of every source if it names none."""
+    named = [item for item in evidence if item.get("source") and item["source"] in reason]
+    return all(_is_old(item, article_date) for item in named or evidence)
+
+
 def build_claim_evidence_text(claims: list[dict[str, Any]]) -> str:
     """List each claim with the excerpts found for it."""
     sections = []
@@ -1450,7 +1473,7 @@ def _ask_for_verdicts(claims: list[dict[str, Any]], article_date: str) -> dict[i
 
 
 def _claim_verdict(
-    verification: dict[str, Any], evidence: list[dict[str, Any]]
+    verification: dict[str, Any], evidence: list[dict[str, Any]], article_date: str
 ) -> tuple[str, str]:
     """Return the final status and reason for one claim."""
     if not evidence:
@@ -1464,6 +1487,8 @@ def _claim_verdict(
         return "UNVERIFIED", AI_NO_VERDICT_REASON
 
     status = str(verification.get("status", "UNVERIFIED")).upper().strip()
+    if status == "CONTRADICTED" and _contradicted_only_by_old_evidence(reason, evidence, article_date):
+        return "UNVERIFIED", OLD_EVIDENCE_REASON
     return (status if status in ALLOWED_STATUSES else "UNVERIFIED"), reason
 
 
@@ -1509,7 +1534,7 @@ def verify_claims(
 
     for index, claim in enumerate(prepared_claims, start=1):
         evidence = claim.pop("_evidence")
-        status, reason = _claim_verdict(claim.pop("_verdict", {}), evidence)
+        status, reason = _claim_verdict(claim.pop("_verdict", {}), evidence, article_date)
         claim.update({
             "verification": {
                 "claim_index": index,
