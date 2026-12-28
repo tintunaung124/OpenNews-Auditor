@@ -14,7 +14,7 @@
     <header>
         <div class="wrap">
             <h1>OpenNews Auditor</h1>
-            <p>Paste a news article link to check its claims against other sources.</p>
+            <p>Paste a news article link or upload a screenshot to check its claims against other sources.</p>
         </div>
     </header>
 
@@ -26,7 +26,11 @@
                     <input type="url" id="article-url" placeholder="https://news.example.com/article">
                     <button id="search-button" type="button">Begin audit</button>
                 </div>
-                <p>An audit usually takes two to three minutes.</p>
+                <p class="upload">
+                    <input type="file" id="screenshot" class="visually-hidden" accept="image/png,image/jpeg,image/webp">
+                    <label for="screenshot">Or upload a screenshot</label>
+                </p>
+                <p>An audit usually takes about a minute.</p>
             </div>
         </section>
 
