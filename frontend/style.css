@@ -69,6 +69,19 @@ header p { margin-top: 0.4rem; font-size: 1.15rem; }
     margin: 0.4rem 0 0.6rem;
 }
 
+.upload { margin-bottom: 0.6rem; }
+
+.upload label {
+    display: inline-block;
+    padding: 0.5rem 0.9rem;
+    border: 2px solid var(--paper-light);
+    cursor: pointer;
+}
+
+.upload label:hover { color: var(--ink); background: var(--paper-light); }
+.upload input:focus-visible + label { outline: 3px solid #fff; outline-offset: 2px; }
+.upload input:disabled + label { opacity: 0.5; cursor: wait; }
+
 input {
     flex: 1;
     min-width: 0;

@@ -1,5 +1,6 @@
 const articleUrl = document.getElementById("article-url");
 const searchButton = document.getElementById("search-button");
+const screenshotInput = document.getElementById("screenshot");
 const resultDiv = document.getElementById("result");
 
 const VERDICTS = ["SUPPORTED", "PARTIALLY_SUPPORTED", "UNSUPPORTED", "CONTRADICTED", "UNVERIFIED"];
@@ -12,7 +13,10 @@ const VERDICT_MEANINGS = {
 };
 const CLEAR_HEADLINE_STATUSES = ["NO_CLEAR_INDICATORS", "LOW", "NOT_ANALYZED"];
 
+const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
+
 let auditRunning = false;
+let lastScreenshot = null;
 
 /* ---------- Text helpers ---------- */
 
@@ -286,6 +290,7 @@ function renderError(message) {
 function setAuditRunning(running) {
     auditRunning = running;
     searchButton.setAttribute("aria-disabled", String(running));
+    screenshotInput.disabled = running;
     searchButton.textContent = running ? "Auditing…" : "Begin audit";
 }
 
@@ -297,34 +302,50 @@ function startElapsedTimer() {
     }, 1000);
 }
 
-async function runAudit() {
+function auditLink() {
     if (auditRunning) {
         return;
     }
 
+    lastScreenshot = null;
     const url = articleUrl.value.trim();
     if (!url) {
         renderError("Enter a complete article URL, then try again.");
         return;
     }
 
+    runAudit("/audit", {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url })
+    });
+}
+
+function auditScreenshot(file) {
+    lastScreenshot = file;
+    if (file.size > MAX_SCREENSHOT_BYTES) {
+        renderError("This picture is too large. The limit is 8 MB.");
+        return;
+    }
+
+    const body = new FormData();
+    body.append("image", file);
+    runAudit("/audit-image", { body });
+}
+
+async function runAudit(endpoint, request) {
     renderLoading();
     setAuditRunning(true);
     const elapsedTimer = startElapsedTimer();
 
     try {
-        const response = await fetch("/audit", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ url })
-        });
+        const response = await fetch(endpoint, { method: "POST", ...request });
         const data = await response.json();
 
         if (!response.ok || data.error || data.detail) {
             renderError(
                 data.error ||
                 data.detail ||
-                "The audit service returned an unexpected error. Check the URL and try again."
+                "The audit service returned an unexpected error. Check the link or picture and try again."
             );
         } else {
             renderReport(data);
@@ -342,17 +363,32 @@ async function runAudit() {
     }
 }
 
-searchButton.addEventListener("click", runAudit);
+searchButton.addEventListener("click", auditLink);
+
+screenshotInput.addEventListener("change", () => {
+    const [file] = screenshotInput.files;
+    // Cleared so that choosing the same picture again still starts an audit.
+    screenshotInput.value = "";
+    if (file) {
+        auditScreenshot(file);
+    }
+});
 
 articleUrl.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
         event.preventDefault();
-        runAudit();
+        auditLink();
     }
 });
 
 resultDiv.addEventListener("click", (event) => {
-    if (event.target.matches('[data-action="retry"]')) {
-        runAudit();
+    if (!event.target.matches('[data-action="retry"]')) {
+        return;
+    }
+
+    if (lastScreenshot) {
+        auditScreenshot(lastScreenshot);
+    } else {
+        auditLink();
     }
 });
