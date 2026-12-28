@@ -263,7 +263,7 @@ function renderLoading() {
     resultDiv.innerHTML = `
         <div class="state-card loading-state" role="status" aria-live="polite" aria-busy="true">
             <h2>Analyzing article</h2>
-            <p>Extracting claims and checking independent evidence. This may take a few minutes.</p>
+            <p>Extracting claims and checking independent evidence. This usually takes about a minute.</p>
             <p class="loading-elapsed" aria-hidden="true">Elapsed <span data-elapsed>0:00</span></p>
         </div>
     `;

@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
 
@@ -33,6 +33,7 @@ from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 try:
     from google import genai
+    from google.genai import types as genai_types
 except ImportError:
     genai = None
 
@@ -79,6 +80,8 @@ HF_TOKEN = os.getenv("HF_TOKEN")
 GROQ_MODEL = "openai/gpt-oss-120b"
 GEMINI_MODEL = "gemini-3.6-flash"
 HF_MODEL = "openai/gpt-oss-120b"
+GEMINI_TIMEOUT = 20
+MAX_GROQ_WAIT = 60  # a longer wait means the daily limit is used up
 
 
 DEFAULT_HEADERS = {
@@ -102,17 +105,20 @@ MAX_NEWS_RESULTS = 5  # keep each claim bounded and avoid long audit runs
 MAX_QUERY_PARTS = 8
 MAX_QUERY_ENTITIES = 4  # leaves room for words that say what happened
 MAX_ARTICLE_CHARACTERS = 30000
-MAX_EVIDENCE_CHARACTERS = 2500
-EVIDENCE_PASSAGE_SENTENCES = 3
+MAX_DOWNLOAD_WORKERS = 12
+# These keep a whole audit under about 7,000 tokens, because Groq's free plan
+# allows 8,000 tokens a minute.
+MAX_ANALYZED_CHARACTERS = 8000
+MAX_CLAIMS = 5
+MAX_SOURCES_PER_CLAIM = 2
+MAX_EXCERPT_CHARACTERS = 600
 MAX_AUDITS_PER_VISITOR = 5
 MAX_AUDITS_PER_DAY = 20
+MAX_SAVED_AUDITS = 100
 MINIMUM_EVIDENCE_COVERAGE = 0.50
 MINIMUM_EVIDENCE_TEXT_LENGTH = 400
 ORIGINAL_TITLE_DUPLICATE_THRESHOLD = 0.90
 ARTICLE_DUPLICATE_TEXT_OVERLAP = 0.45
-# Keep evidence prompts below Groq's token-per-minute request limit so a
-# large batch does not incur a slower provider fallback.
-VERIFICATION_BATCH_SIZE = 3
 
 PRIVATE_URL_ERROR = "Local or private network URLs cannot be audited."
 AI_UNAVAILABLE_ERROR = (
@@ -283,6 +289,36 @@ class DailyAuditLimit:
 audit_limit = DailyAuditLimit()
 
 
+class SavedAudits:
+    """Remember today's audits (UTC), so the same link is not audited twice."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._day = None
+        self._results: dict[str, dict[str, Any]] = {}
+
+    def _start_new_day(self) -> None:
+        today = datetime.now(timezone.utc).date()
+        if today != self._day:
+            self._day = today
+            self._results.clear()
+
+    def get(self, url: str) -> dict[str, Any] | None:
+        with self._lock:
+            self._start_new_day()
+            return self._results.get(normalize_url(url))
+
+    def save(self, url: str, result: dict[str, Any]) -> None:
+        with self._lock:
+            self._start_new_day()
+            if len(self._results) >= MAX_SAVED_AUDITS:
+                self._results.pop(next(iter(self._results)))
+            self._results[normalize_url(url)] = result
+
+
+saved_audits = SavedAudits()
+
+
 def _visitor_address(request: Request) -> str | None:
     """Return the visitor's address on the hosted site, or None when run locally."""
     forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
@@ -326,7 +362,16 @@ def extract_json(text: str) -> Any:
     raise ValueError("The AI response did not contain valid JSON.")
 
 
-def _chat_completion(client: Any, name: str, model: str, prompt: str, **options: Any) -> str:
+def _log_tokens(name: str, purpose: str, sent: Any, received: Any, total: Any) -> None:
+    logging.info(
+        "TOKENS provider=%s purpose=%r prompt=%s completion=%s total=%s",
+        name, purpose, sent, received, total,
+    )
+
+
+def _chat_completion(
+    client: Any, name: str, model: str, prompt: str, purpose: str, **options: Any
+) -> str:
     """Send one prompt to a client that follows the OpenAI chat format."""
     if not client:
         raise RuntimeError(f"{name} is not configured.")
@@ -337,6 +382,9 @@ def _chat_completion(client: Any, name: str, model: str, prompt: str, **options:
         temperature=0.1,
         **options,
     )
+    usage = response.usage
+    if usage:
+        _log_tokens(name, purpose, usage.prompt_tokens, usage.completion_tokens, usage.total_tokens)
     return _clean_ai_result(response.choices[0].message.content, name)
 
 
@@ -346,50 +394,87 @@ def _clean_ai_result(result: str | None, name: str) -> str:
     return clean_json_markdown(result)
 
 
-def ask_groq(prompt: str) -> str:
+def ask_groq(prompt: str, purpose: str = "AI analysis") -> str:
     """Send a prompt to Groq."""
-    return _chat_completion(groq_client, "Groq", GROQ_MODEL, prompt)
+    return _chat_completion(groq_client, "Groq", GROQ_MODEL, prompt, purpose, reasoning_effort="low")
 
 
-def ask_gemini(prompt: str) -> str:
-    """Send a prompt to Gemini."""
+def ask_gemini(prompt: str, purpose: str = "AI analysis") -> str:
+    """Send a prompt to Gemini, giving up when it is slow."""
     if not gemini_client:
         raise RuntimeError("Gemini is not configured.")
 
-    response = gemini_client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
+    response = gemini_client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=genai_types.GenerateContentConfig(
+            http_options=genai_types.HttpOptions(timeout=GEMINI_TIMEOUT * 1000),  # milliseconds
+        ),
+    )
+    usage = response.usage_metadata
+    if usage:
+        _log_tokens(
+            "Gemini", purpose,
+            usage.prompt_token_count, usage.candidates_token_count, usage.total_token_count,
+        )
     return _clean_ai_result(response.text, "Gemini")
 
 
-def ask_huggingface(prompt: str) -> str:
+def ask_huggingface(prompt: str, purpose: str = "AI analysis") -> str:
     """Send a prompt to Hugging Face."""
-    return _chat_completion(hf_client, "Hugging Face", HF_MODEL, prompt, max_tokens=4096)
+    return _chat_completion(hf_client, "Hugging Face", HF_MODEL, prompt, purpose, max_tokens=4096)
+
+
+def _rate_limit_wait(error: Exception) -> float | None:
+    """Return how many seconds a rate-limited provider asks us to wait, if it is short."""
+    response = getattr(error, "response", None)
+    if getattr(response, "status_code", None) != 429:
+        return None
+    try:
+        seconds = float(response.headers.get("retry-after", ""))
+    except ValueError:
+        return None
+    return seconds if 0 <= seconds <= MAX_GROQ_WAIT else None
 
 
 def ask_ai(prompt: str, purpose: str = "AI analysis") -> str:
-    """Try each configured AI provider until one succeeds."""
+    """Try each AI provider, then Groq once more if it was only rate-limited."""
     providers = [
         ("Groq", ask_groq, groq_client),
         ("Gemini", ask_gemini, gemini_client),
         ("Hugging Face", ask_huggingface, hf_client),
     ]
     errors = []
+    groq_ready_at = None
 
-    for name, ask, client in providers:
-        if not client:
-            continue
-
+    def attempt(name: str, ask: Any) -> str | None:
+        nonlocal groq_ready_at
+        logging.info("AI provider: %s for %s", name, purpose)
+        started = perf_counter()
         try:
-            logging.info("AI provider: %s for %s", name, purpose)
-            started = perf_counter()
-            result = ask(prompt)
-            logging.info(
-                "%s succeeded elapsed_seconds=%.3f retry_wait_seconds=0.000 purpose=%s",
-                name, perf_counter() - started, purpose,
-            )
-            return result
+            result = ask(prompt, purpose)
         except Exception as error:
             errors.append(f"{name}: {error}")
             logging.warning("%s failed: %s", name, error)
+            wait = _rate_limit_wait(error)
+            if name == "Groq" and wait is not None:
+                groq_ready_at = perf_counter() + wait
+            return None
+        logging.info(
+            "%s succeeded elapsed_seconds=%.3f purpose=%s", name, perf_counter() - started, purpose,
+        )
+        return result
+
+    for name, ask, client in providers:
+        if client and (result := attempt(name, ask)):
+            return result
+
+    if groq_ready_at is not None:
+        wait = max(0.0, groq_ready_at - perf_counter())
+        logging.info("Waiting %.1f seconds for Groq's rate limit.", wait)
+        sleep(wait)
+        if result := attempt("Groq", ask_groq):
+            return result
 
     raise AIUnavailableError(
         f"All AI providers failed for {purpose}. Errors: {' | '.join(errors)}"
@@ -600,56 +685,75 @@ def _clean_claims(items: Any) -> list[dict[str, Any]]:
     return claims
 
 
-def extract_claims(article_text: str) -> list[dict[str, Any]]:
-    """Use AI to extract the main verifiable claims."""
+def _headline_analysis(headline: str, data: Any) -> dict[str, Any]:
+    """Read the AI's headline checks, with a neutral result for any it left out."""
+    reason = "Headline analysis was unavailable." if headline else ""
+    analysis = {
+        "headline": headline,
+        "bias": {"status": "NO_CLEAR_INDICATORS", "reason": reason},
+        "misleading": {"status": "NO_CLEAR_INDICATORS", "reason": reason},
+        "sensationalism": {"status": "LOW", "reason": reason},
+    }
+    if headline and isinstance(data, dict):
+        for check in ("bias", "misleading", "sensationalism"):
+            if isinstance(data.get(check), dict) and data[check].get("status"):
+                analysis[check] = data[check]
+    return analysis
+
+
+def analyze_article(
+    headline: str, article_text: str
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Use one AI call to extract the main claims and analyze the headline."""
     prompt = f"""
-You are the claim extraction component of a news auditing system.
+You prepare a news article for fact-checking. Do two tasks and return ONLY valid JSON.
 
-Read the article below and identify the main factual claims that
-can be independently checked using external evidence.
+TASK 1: CLAIMS
+Pick the {MAX_CLAIMS} most important factual claims that can be checked against other news
+sources, or fewer if the article has fewer. Each claim must be one specific statement that
+makes sense on its own, with the names, places, dates and numbers the article gives.
+Skip opinions, predictions and questions. Add nothing that is not in the article, and do
+not judge whether a claim is true.
 
-Extract between 5 and 10 important claims.
-
-Only extract claims that are factual and potentially verifiable.
-
-Do NOT decide whether a claim is true or false.
-
-Do NOT add facts that are not present in the article.
-
-Ignore opinions, predictions, rhetorical questions, and purely
-subjective statements unless they contain a specific factual claim.
-
-Return ONLY valid JSON.
+TASK 2: HEADLINE
+Compare the headline with the article. Look for bias, misleading presentation and
+sensationalism. One positive or negative word is not bias by itself. Do not judge whether
+the article is true, accuse the publisher of deception, or guess political affiliation.
 
 Use this exact format:
-
 {{
   "claims": [
     {{
       "claim": "A specific factual statement",
       "type": "event|location|number|person|organization|policy|historical|other",
-      "entities": ["important entity"],
-      "evidence_in_article": "Short description of where the article supports the claim",
-      "source_attribution": "Named source if the article attributes the claim, otherwise empty string",
-      "verification_required": true
+      "entities": ["important name"],
+      "evidence_in_article": "Where the article supports it, in under 15 words",
+      "source_attribution": "Named source the article gives for it, or empty"
     }}
-  ]
+  ],
+  "headline_analysis": {{
+    "bias": {{"status": "NO_CLEAR_INDICATORS|POTENTIAL_BIAS", "reason": "One short sentence"}},
+    "misleading": {{"status": "NO_CLEAR_INDICATORS|POTENTIALLY_MISLEADING", "reason": "One short sentence"}},
+    "sensationalism": {{"status": "LOW|MODERATE|HIGH", "reason": "One short sentence"}}
+  }}
 }}
 
-ARTICLE:
+HEADLINE: {headline or "(none)"}
 
-{article_text[:MAX_ARTICLE_CHARACTERS]}
+ARTICLE:
+{article_text[:MAX_ANALYZED_CHARACTERS]}
 """
 
     try:
-        with timed_stage("claim_extraction"):
-            raw = ask_ai(prompt, purpose="claim extraction")
-
-        return _clean_claims(_items_from_json(extract_json(raw), "claims"))[:10]
+        with timed_stage("article_analysis"):
+            data = extract_json(ask_ai(prompt, purpose="claims and headline"))
+        claims = _clean_claims(_items_from_json(data, "claims"))[:MAX_CLAIMS]
+        checks = data.get("headline_analysis") if isinstance(data, dict) else None
+        return claims, _headline_analysis(headline, checks)
     except AIUnavailableError:
         raise
     except Exception as error:
-        logging.error("Claim extraction error: %s", error)
+        logging.error("Article analysis error: %s", error)
         raise RuntimeError("Could not extract factual claims from the article.")
 
 
@@ -1134,6 +1238,30 @@ def build_article_evidence(
         return None
 
 
+def _submitted_urls(original_url: str, original_article: dict[str, Any] | None) -> set[str]:
+    """Return every known address of the submitted article."""
+    article = original_article or {}
+    addresses = (original_url, article.get("url", ""), article.get("canonical_url", ""))
+    return {normalize_url(str(address)) for address in addresses} - {""}
+
+
+def _download_evidence(
+    articles: list[dict[str, Any]],
+    original_urls: set[str],
+    evidence_cache: dict[str, dict[str, Any] | None],
+) -> None:
+    """Download the articles that are not in the cache yet, all at the same time."""
+    pending: dict[str, dict[str, Any]] = {}
+    for article in articles:
+        cache_key = normalize_url(str(article.get("url", "")))
+        if cache_key and cache_key not in original_urls and cache_key not in evidence_cache:
+            pending.setdefault(cache_key, article)
+    if pending:
+        with ThreadPoolExecutor(max_workers=min(MAX_DOWNLOAD_WORKERS, len(pending))) as executor:
+            results = executor.map(build_article_evidence, pending.values())
+            evidence_cache.update(zip(pending, results))
+
+
 def collect_evidence(
     articles: list[dict[str, Any]],
     original_url: str,
@@ -1145,38 +1273,14 @@ def collect_evidence(
         evidence_cache = {}
 
     original_publisher = _publisher_key(original_url)
-    original_urls = {normalize_url(original_url)}
-    for key in ("url", "canonical_url"):
-        normalized = normalize_url(str((original_article or {}).get(key, "")))
-        if normalized:
-            original_urls.add(normalized)
-
-    cache_keys: list[str] = []
-    pending: dict[str, dict[str, Any]] = {}
-    for article in articles:
-        raw_url = str(article.get("url", "")).strip()
-        if not raw_url:
-            continue
-        cache_key = normalize_url(raw_url)
-        if cache_key in original_urls:
-            logging.info("Skipping submitted article before downloading: %s", raw_url)
-            continue
-        cache_keys.append(cache_key)
-        if cache_key not in evidence_cache:
-            pending.setdefault(cache_key, article)
-
-    # Resolve and download independent candidates concurrently, but keep the
-    # original RSS order when applying evidence and duplicate filters below.
-    if pending:
-        with ThreadPoolExecutor(max_workers=min(4, len(pending))) as executor:
-            results = executor.map(build_article_evidence, pending.values())
-            evidence_cache.update(zip(pending, results))
+    original_urls = _submitted_urls(original_url, original_article)
+    _download_evidence(articles, original_urls, evidence_cache)
 
     evidence: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     seen_domains: set[str] = set()
-    for cache_key in cache_keys:
-        item = evidence_cache[cache_key]
+    for article in articles:
+        item = evidence_cache.get(normalize_url(str(article.get("url", ""))))
         if not item:
             continue
 
@@ -1206,195 +1310,74 @@ def collect_evidence(
     return evidence
 
 
-def _relevant_passages(text: str, claim_text: str) -> str:
-    """Return the parts of an article that share the most words with the claim."""
-    if len(text) <= MAX_EVIDENCE_CHARACTERS:
-        return text
-
-    sentences = [part.strip() for part in re.split(r"\n+|(?<=[.!?])\s+", text) if part.strip()]
-    passages = [
-        " ".join(sentences[start:start + EVIDENCE_PASSAGE_SENTENCES])
-        for start in range(0, len(sentences), EVIDENCE_PASSAGE_SENTENCES)
-    ]
+def _best_excerpt(text: str, claim_text: str) -> tuple[int, str]:
+    """Return the part of an article that shares the most words with the claim, and how many."""
     claim_words = set(re.findall(r"\w+", claim_text.casefold())) - QUERY_STOP_WORDS
-    matches = [len(claim_words & set(re.findall(r"\w+", passage.casefold()))) for passage in passages]
+    sentences = [part.strip() for part in re.split(r"\n+|(?<=[.!?])\s+", text) if part.strip()]
+    best = (-1, "")
+    for start in range(len(sentences)):
+        excerpt = sentences[start][:MAX_EXCERPT_CHARACTERS]
+        for sentence in sentences[start + 1:]:
+            if len(excerpt) + len(sentence) >= MAX_EXCERPT_CHARACTERS:
+                break
+            excerpt += " " + sentence
+        matches = len(claim_words & set(re.findall(r"\w+", excerpt.casefold())))
+        if matches > best[0]:
+            best = (matches, excerpt)
+    return best
 
-    # The opening says what the article is about, so it is always kept.
-    ranked = sorted(range(1, len(passages)), key=lambda index: -matches[index])
-    chosen = {0: passages[0][:MAX_EVIDENCE_CHARACTERS]}
-    remaining = MAX_EVIDENCE_CHARACTERS - len(chosen[0])
-    for index in ranked:
-        if len(passages[index]) <= remaining:
-            chosen[index] = passages[index]
-            remaining -= len(passages[index])
-    return "\n[...]\n".join(chosen[index] for index in sorted(chosen))
+
+def _most_relevant(evidence: list[dict[str, Any]], claim_text: str) -> list[dict[str, Any]]:
+    """Keep the sources that match the claim best, each with one short excerpt."""
+    ranked = []
+    for item in evidence:
+        matches, excerpt = _best_excerpt(item.get("text", ""), claim_text)
+        ranked.append((matches, {**item, "excerpt": excerpt}))
+    ranked.sort(key=lambda pair: -pair[0])
+    return [item for _, item in ranked[:MAX_SOURCES_PER_CLAIM]]
 
 
-def build_claim_evidence_text(
-    claims: list[dict[str, Any]]
-) -> str:
-    """Format only independently retrieved external article evidence."""
+def build_claim_evidence_text(claims: list[dict[str, Any]]) -> str:
+    """List each claim with the excerpts found for it."""
     sections = []
-
     for index, claim in enumerate(claims, start=1):
-        evidence_sections = [
-            f"""
-Evidence {evidence_index}
-Evidence type: {item.get('evidence_type', '')}
-Publisher: {item.get('source', '')}
-Title: {item.get('title', '')}
-Published: {item.get('published', '')}
-URL: {item.get('url', '')}
-Most relevant parts of the article:
-{_relevant_passages(item.get('text', ''), claim.get('claim', ''))}
-"""
-            for evidence_index, item in enumerate(claim.get("_evidence", []), start=1)
-        ]
-        evidence_text = (
-            "\n".join(evidence_sections)
-            or "No usable full-text external evidence was found."
+        sources = "\n".join(
+            f"- {item.get('source', '')} | {item.get('title', '')} | "
+            f"Published: {item.get('published') or 'unknown'}\n  {item['excerpt']}"
+            for item in claim["_evidence"]
         )
-
-        sections.append(
-            f"""
-==================================================
-CLAIM {index}
-==================================================
-Claim:
-{claim.get('claim', '')}
-Type:
-{claim.get('type', '')}
-Entities:
-{json.dumps(claim.get('entities', []))}
-Independent external evidence:
-{evidence_text}
-"""
-        )
-
-    return "\n".join(sections)
+        sections.append(f"CLAIM {index}: {claim['claim']}\nEVIDENCE:\n{sources}")
+    return "\n\n".join(sections)
 
 
-def build_verification_prompt(
-    claims_text: str,
-    article_date: str = "",
-) -> str:
-    """Create the detailed claim verification prompt."""
+def build_verification_prompt(claims_text: str, article_date: str = "") -> str:
+    """Create the claim verification prompt."""
     return f"""
-You are the factual claim verification component of
-a news auditing system.
+You verify claims for a news auditing system. Use ONLY the evidence excerpts listed under
+each claim, never your own knowledge and never evidence listed under another claim.
 
-Verify each claim using ONLY the external evidence provided below.
+STATUSES
+SUPPORTED: the evidence directly confirms the main claim and its important details.
+PARTIALLY_SUPPORTED: it confirms some important parts but not all.
+CONTRADICTED: it directly conflicts with the claim.
+UNSUPPORTED: it is about the same event but does not establish the claim.
+UNVERIFIED: there is not enough usable evidence to decide.
+Missing evidence never means a claim is false.
 
-Do not use your general world knowledge as evidence.
+DATES
+The claims were published on {article_date or "an unknown date"}. Today is {datetime.now(timezone.utc).date().isoformat()}.
+Words such as "Tuesday" in a claim are relative to the date the claims were published.
+Check that evidence describes the same event. An earlier attempt, a previous year or a
+similar event can neither support nor contradict the claim, and evidence published before
+an event cannot contradict it. If all evidence is about a different event, use UNVERIFIED.
 
-IMPORTANT RULES:
+REASONS
+Compare people, places, dates, numbers and actions. Write 1-2 sentences specific to the
+claim, naming the publisher. For PARTIALLY_SUPPORTED, say what is confirmed and what is not.
+For CONTRADICTED, say what conflicts.
 
-1. SUPPORTED means the evidence directly confirms the main
-   factual claim and its important details.
-
-2. PARTIALLY_SUPPORTED means the evidence confirms some
-   important parts of the claim, but does not confirm all
-   of its details.
-
-   For PARTIALLY_SUPPORTED, explain:
-   - what part is supported
-   - what part is not confirmed
-   - which evidence supports the conclusion
-
-3. UNSUPPORTED means the available evidence does not provide
-   sufficient support for the claim.
-
-4. CONTRADICTED means reliable evidence directly conflicts
-   with the claim.
-
-5. UNVERIFIED means there is not enough usable evidence to
-   determine whether the claim is supported.
-
-6. Lack of evidence does NOT automatically mean false.
-
-7. A Google News or Bing RSS headline/snippet alone is NOT evidence; use only the retrieved article text.
-
-8. Do not treat the submitted article, a copied/syndicated version of it, or repeated versions of the same report as independent corroboration.
-
-9. Do not invent facts.
-
-10. Do not assume multiple articles repeating the same statement
-    independently verify it.
-
-11. Compare exact details such as people, places, dates,
-    numbers, organizations, events, relationships, and actions.
-
-12. The reason MUST be specific to the individual claim.
-
-13. Do NOT use the same generic reason for multiple claims
-    when the evidence differs.
-
-14. The reason should normally be 1-3 sentences.
-
-15. For PARTIALLY_SUPPORTED claims, explicitly identify both
-    the supported portion and the missing or unconfirmed portion.
-
-16. For SUPPORTED claims, explain which evidence directly
-    confirms the important details.
-
-17. For UNSUPPORTED claims, explain why the provided evidence
-    does not establish the claim.
-
-18. For CONTRADICTED claims, explain the specific conflict.
-
-19. For UNVERIFIED claims, explain that the available evidence
-    was insufficient and do not call the claim false.
-
-DATES:
-
-The claims come from an article published on: {article_date or "unknown date"}
-Today is: {datetime.now(timezone.utc).date().isoformat()}
-
-20. Words such as "Tuesday" or "last week" in a claim are relative to
-    the date the claims were published.
-
-21. Before using evidence, check its "Published" date and make sure it
-    describes the same event as the claim. An earlier attempt, a
-    previous year, or a similar event is a different event, and it
-    can neither support nor contradict the claim.
-
-22. Evidence published before the claimed event happened cannot
-    contradict it. For example, a report that a launch was cancelled
-    on Monday does not contradict a launch on Tuesday.
-
-23. If all the evidence is about a different event, use UNVERIFIED.
-
-SEPARATE CLAIMS:
-
-24. Judge each claim using ONLY the evidence listed under that claim.
-    Never use or mention evidence listed under another claim.
-
-Return ONLY valid JSON.
-
-Use exactly this structure:
-
-{{
-  "verifications": [
-    {{
-      "claim_index": 1,
-      "status": "SUPPORTED",
-      "reason": "Detailed claim-specific explanation.",
-      "supporting_sources": [
-        "Publisher name"
-      ]
-    }}
-  ]
-}}
-
-Allowed statuses:
-
-SUPPORTED
-PARTIALLY_SUPPORTED
-UNSUPPORTED
-CONTRADICTED
-UNVERIFIED
-
-CLAIMS AND EVIDENCE:
+Return ONLY valid JSON with one entry for every claim:
+{{"verifications": [{{"claim_index": 1, "status": "SUPPORTED", "reason": "..."}}]}}
 
 {claims_text}
 """
@@ -1425,52 +1408,45 @@ def normalize_url(url: str) -> str:
     return urlunparse((scheme or "https", netloc, path, "", urlencode(query, doseq=True), ""))
 
 
-def _cites_another_claim(
-    reason: str, claim: dict[str, Any], batch: list[tuple[int, dict[str, Any]]]
-) -> bool:
-    """Tell whether a reason names a publisher that only another claim's evidence has."""
+def _sources_cited_from_other_claims(
+    reason: str, claim: dict[str, Any], claims: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Find sources that a reason names but that were only listed under another claim."""
     own = {item.get("source", "") for item in claim["_evidence"]}
-    others = {item.get("source", "") for _, other in batch for item in other["_evidence"]} - own
     # Names inside the claim's own sources, such as "Space" in "Space Daily", do not count.
     for name in own:
         reason = reason.replace(name, "") if name else reason
-    return any(name and re.search(rf"\b{re.escape(name)}\b", reason) for name in others)
+    others = {
+        item.get("source", ""): item for other in claims for item in other["_evidence"]
+    }
+    return [
+        item for name, item in others.items()
+        if name and name not in own and re.search(rf"\b{re.escape(name)}\b", reason)
+    ]
 
 
-def _verify_batch(
-    batch: list[tuple[int, dict[str, Any]]], article_date: str
-) -> dict[int, dict[str, Any]]:
-    """Ask the AI to verify one batch; returns verdicts by claim number."""
-    first, last = batch[0][0], batch[-1][0]
-    claims_text = build_claim_evidence_text([claim for _, claim in batch])
+def _ask_for_verdicts(claims: list[dict[str, Any]], article_date: str) -> dict[int, dict[str, Any]]:
+    """Ask the AI to check every claim in one call; returns verdicts by position in the list."""
     try:
-        with timed_stage("ai_verification", claims=f"{first}-{last}"):
+        with timed_stage("ai_verification", claims=len(claims)):
             raw = ask_ai(
-                build_verification_prompt(claims_text, article_date),
-                purpose=f"batch claim verification ({first}-{last})",
+                build_verification_prompt(build_claim_evidence_text(claims), article_date),
+                purpose="claim verification",
             )
         verifications = _items_from_json(extract_json(raw), "verifications")
     except Exception as error:
-        logging.error("Batch verification failed for claims %s-%s: %s", first, last, error)
+        logging.error("Claim verification failed: %s", error)
         return {}
 
-    results: dict[int, dict[str, Any]] = {}
+    verdicts: dict[int, dict[str, Any]] = {}
     for item in verifications if isinstance(verifications, list) else []:
-        if not isinstance(item, dict):
-            continue
         try:
-            position = int(item.get("claim_index"))
-        except (TypeError, ValueError):
+            position = int(item["claim_index"]) - 1
+        except (KeyError, TypeError, ValueError):
             continue
-        if 1 <= position <= len(batch):
-            results[batch[position - 1][0]] = item
-
-    for index, claim in batch:
-        if index in results and _cites_another_claim(str(results[index].get("reason", "")), claim, batch):
-            logging.warning("Claim %s used another claim's evidence. Checking it alone.", index)
-            del results[index]
-            results.update(_verify_batch([(index, claim)], article_date))
-    return results
+        if 0 <= position < len(claims):
+            verdicts[position] = item
+    return verdicts
 
 
 def _claim_verdict(
@@ -1497,35 +1473,43 @@ def verify_claims(
     original_article: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Search for independent evidence and verify only claims with evidence."""
-    prepared_claims: list[dict[str, Any]] = []
     evidence_cache: dict[str, dict[str, Any] | None] = {}
-    for index, claim in enumerate(claims, start=1):
-        logging.info("Searching external evidence for claim %s.", index)
-        articles = search_news(claim, original_url=original_url)
+    with timed_stage("search_all"), ThreadPoolExecutor(max_workers=max(1, len(claims))) as executor:
+        found = list(executor.map(lambda claim: search_news(claim, original_url=original_url), claims))
+    with timed_stage("download_all"):
+        _download_evidence(
+            [article for articles in found for article in articles],
+            _submitted_urls(original_url, original_article),
+            evidence_cache,
+        )
+
+    prepared_claims = []
+    for claim, articles in zip(claims, found):
         evidence = collect_evidence(
             articles, original_url, original_article, evidence_cache=evidence_cache,
         )
-        prepared_claims.append({**claim, "_evidence": evidence})
-        logging.info(
-            "Usable independent full-text sources for claim %s: %s", index, len(evidence),
-        )
+        prepared_claims.append({**claim, "_evidence": _most_relevant(evidence, claim["claim"])})
 
     # Only claims with actual external article text are sent to the verifier.
     # This prevents the model from generating verdicts from the claim alone.
-    evidence_claims = [
-        (index, claim) for index, claim in enumerate(prepared_claims, start=1)
-        if claim["_evidence"]
-    ]
+    evidence_claims = [claim for claim in prepared_claims if claim["_evidence"]]
     article_date = (original_article or {}).get("published", "")
-    verifications: dict[int, dict[str, Any]] = {}
-    for start in range(0, len(evidence_claims), VERIFICATION_BATCH_SIZE):
-        verifications.update(
-            _verify_batch(evidence_claims[start:start + VERIFICATION_BATCH_SIZE], article_date)
+    verdicts = _ask_for_verdicts(evidence_claims, article_date) if evidence_claims else {}
+
+    # Show every source the AI used, even one that was listed under another claim.
+    borrowed = [
+        _sources_cited_from_other_claims(
+            str(verdicts.get(position, {}).get("reason", "")), claim, evidence_claims
         )
+        for position, claim in enumerate(evidence_claims)
+    ]
+    for position, claim in enumerate(evidence_claims):
+        claim["_evidence"] = claim["_evidence"] + borrowed[position]
+        claim["_verdict"] = verdicts.get(position, {})
 
     for index, claim in enumerate(prepared_claims, start=1):
         evidence = claim.pop("_evidence")
-        status, reason = _claim_verdict(verifications.get(index, {}), evidence)
+        status, reason = _claim_verdict(claim.pop("_verdict", {}), evidence)
         claim.update({
             "verification": {
                 "claim_index": index,
@@ -1584,117 +1568,25 @@ def _audit_status(score: float | None, claims: list[dict[str, Any]]) -> str:
     return "INSUFFICIENT_EVIDENCE"
 
 
-def _default_headline_analysis(headline: str, reason: str) -> dict[str, Any]:
-    """Return a neutral headline analysis with the same reason for each check."""
-    return {
-        "headline": headline,
-        "bias": {"status": "NO_CLEAR_INDICATORS", "reason": reason},
-        "misleading": {"status": "NO_CLEAR_INDICATORS", "reason": reason},
-        "sensationalism": {"status": "LOW", "reason": reason},
-    }
-
-
-def analyze_headline(headline: str, article_text: str) -> dict[str, Any]:
-    """Analyze headline bias, misleading presentation, and sensationalism."""
-    if not headline:
-        return _default_headline_analysis("", "")
-
-    prompt = f"""
-You are analyzing a news headline for an auditing system.
-
-Analyze the headline only in relation to the article content.
-
-Do NOT determine whether the article is true or false.
-
-Do NOT accuse the publisher of intentional deception.
-
-Do NOT infer political affiliation.
-
-Look for:
-
-1. Potential bias
-2. Potentially misleading presentation
-3. Sensationalism
-
-A single negative or positive word does not automatically mean
-the headline is biased.
-
-Return ONLY valid JSON.
-
-Use this exact structure:
-
-{{
-  "headline": "{headline}",
-  "bias": {{
-    "status": "NO_CLEAR_INDICATORS",
-    "reason": "Short explanation."
-  }},
-  "misleading": {{
-    "status": "NO_CLEAR_INDICATORS",
-    "reason": "Short explanation."
-  }},
-  "sensationalism": {{
-    "status": "LOW",
-    "reason": "Short explanation."
-  }}
-}}
-
-Allowed bias statuses:
-
-NO_CLEAR_INDICATORS
-POTENTIAL_BIAS
-
-Allowed misleading statuses:
-
-NO_CLEAR_INDICATORS
-POTENTIALLY_MISLEADING
-
-Allowed sensationalism:
-
-LOW
-MODERATE
-HIGH
-
-HEADLINE:
-
-{headline}
-
-ARTICLE:
-
-{article_text[:12000]}
-"""
-
-    try:
-        with timed_stage("headline_analysis"):
-            raw = ask_ai(prompt, purpose="headline analysis")
-
-        data = extract_json(raw)
-        if not isinstance(data, dict):
-            raise ValueError("Invalid headline response.")
-        return data
-    except Exception as error:
-        logging.error("Headline analysis error: %s", error)
-        return _default_headline_analysis(headline, "Headline analysis was unavailable.")
-
-
 def generate_explanation(
     score: float | None,
     claims: list[dict[str, Any]]
 ) -> str:
-    """Generate the overall explanation shown above claim details."""
+    """Write the overall explanation shown above claim details."""
     counts = Counter(claim.get("verification_result", "UNVERIFIED") for claim in claims)
-    supported = counts["SUPPORTED"]
-    partially_supported = counts["PARTIALLY_SUPPORTED"]
-    unsupported = counts["UNSUPPORTED"]
-    contradicted = counts["CONTRADICTED"]
-    unverified = counts["UNVERIFIED"]
-    summary = (
-        f"{supported} claims were supported, "
-        f"{partially_supported} were partially supported, "
-        f"{unsupported} were unsupported, "
-        f"{contradicted} were contradicted, and "
-        f"{unverified} could not be verified."
-    )
+    labels = {
+        "SUPPORTED": ("was supported", "were supported"),
+        "PARTIALLY_SUPPORTED": ("was partly supported", "were partly supported"),
+        "CONTRADICTED": ("was contradicted", "were contradicted"),
+        "UNSUPPORTED": ("was not backed up by the evidence", "were not backed up by the evidence"),
+        "UNVERIFIED": ("could not be verified", "could not be verified"),
+    }
+    results = [
+        f"{counts[status]} {one if counts[status] == 1 else many}"
+        for status, (one, many) in labels.items() if counts[status]
+    ]
+    listed = " and ".join(filter(None, [", ".join(results[:-1]), results[-1]]))
+    summary = f"Of {len(claims)} claims, {listed}." if len(claims) > 1 else f"The only claim {listed[2:]}."
 
     if _audit_status(score, claims) == "AI_UNAVAILABLE":
         return (
@@ -1708,46 +1600,25 @@ def generate_explanation(
             f"verify a sufficient number of the article's claims. {summary}"
         )
 
-    prompt = f"""
-Write a short, neutral explanation of the article audit.
-
-Do not use Markdown, headings, bullet points, bold text, or ALL CAPS.
-
-Do not say that an UNVERIFIED claim is false.
-
-Explain that the trust score reflects how well the independently
-checkable claims were supported by the available external evidence.
-
-Unsupported and unverified claims do not affect the trust score.
-
-The detailed explanation for each individual claim is displayed
-separately, so summarize the overall result without repeating
-every claim.
-
-Trust score: {score}/100
-
-Supported claims: {supported}
-Partially supported claims: {partially_supported}
-Unsupported claims: {unsupported}
-Contradicted claims: {contradicted}
-Unverified claims: {unverified}
-
-Return only the explanation.
-"""
-
-    try:
-        with timed_stage("score_explanation"):
-            return ask_ai(prompt, purpose="trust score explanation").strip()
-    except Exception as error:
-        logging.error("Explanation error: %s", error)
-        return (
-            f"The article received a trust score of {score}/100 "
-            f"based on the available external evidence. {summary}"
+    explanation = (
+        f"The article received a trust score of {score}/100, based on how well independent "
+        f"sources supported its claims. {summary}"
+    )
+    if counts["UNSUPPORTED"] or counts["UNVERIFIED"]:
+        explanation += (
+            " Claims without enough evidence do not affect the score, "
+            "and this does not mean they are false."
         )
+    return explanation
 
 
 def audit_article(url: str, visitor: str | None = None) -> dict[str, Any]:
     """Run the complete article auditing pipeline."""
+    saved = saved_audits.get(url)
+    if saved:
+        logging.info("Returning today's saved audit.")
+        return saved
+
     audit_started = perf_counter()
     logging.info("Starting article audit using bounded RSS search (no DuckDuckGo/Bing HTML scraping).")
 
@@ -1759,7 +1630,7 @@ def audit_article(url: str, visitor: str | None = None) -> dict[str, Any]:
     # Counted here so a page that cannot be opened does not use up an audit.
     if visitor:
         audit_limit.take(visitor)
-    claims = extract_claims(article_text)
+    claims, headline_analysis = analyze_article(headline, article_text)
     logging.info("Claims extracted: %s.", len(claims))
     if not claims:
         raise RuntimeError("No factual claims could be extracted from the article.")
@@ -1767,7 +1638,6 @@ def audit_article(url: str, visitor: str | None = None) -> dict[str, Any]:
     verified_claims = verify_claims(claims, original_url=url, original_article=article)
     with timed_stage("score_calculation"):
         score = calculate_score(verified_claims)
-    headline_analysis = analyze_headline(headline, article_text)
     explanation = generate_explanation(score, verified_claims)
 
     logging.info(
@@ -1777,7 +1647,7 @@ def audit_article(url: str, visitor: str | None = None) -> dict[str, Any]:
         sum(1 for claim in verified_claims if claim["evidence_count"]),
         score,
     )
-    return {
+    result = {
         "url": url,
         "headline": headline,
         "trust_score": score,
@@ -1787,6 +1657,10 @@ def audit_article(url: str, visitor: str | None = None) -> dict[str, Any]:
         "extracted_claims": verified_claims,
         "claims": verified_claims,
     }
+    # An audit the AI could not finish is worth trying again.
+    if all(claim["verification_reason"] != AI_NO_VERDICT_REASON for claim in verified_claims):
+        saved_audits.save(url, result)
+    return result
 
 
 @app.post("/audit")
