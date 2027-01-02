@@ -9,9 +9,7 @@ The system accepts an article URL or a screenshot of a news post, extracts the a
 The system then calculates an explainable Trust Score based on the verification results.
 
 ## Demo 
-| Audit a link | Audit a screenshot |
-| --- | --- |
-| ![Link demo](demo/link-demo.gif) | ![Screenshot demo](demo/image-demo.gif) |
+![Demo of auditing a link and a screenshot](demo/demo.webp)
 
 ## How to Install & Run Locally 
 
