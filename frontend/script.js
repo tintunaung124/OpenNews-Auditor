@@ -4,6 +4,8 @@ const screenshotInput = document.getElementById("screenshot");
 const resultDiv = document.getElementById("result");
 
 const VERDICTS = ["SUPPORTED", "PARTIALLY_SUPPORTED", "UNSUPPORTED", "CONTRADICTED", "UNVERIFIED"];
+// The verdicts that count in the trust score; must match STATUS_SCORES in backend/main.py.
+const SCORED_VERDICTS = ["SUPPORTED", "PARTIALLY_SUPPORTED", "CONTRADICTED"];
 const VERDICT_MEANINGS = {
     SUPPORTED: "Independent sources confirm this claim.",
     PARTIALLY_SUPPORTED: "Independent sources confirm only part of this claim.",
@@ -209,6 +211,7 @@ function renderHeadlineCheck(label, check) {
 
 function renderSummary(score, claims, verificationStatus, explanation) {
     const statuses = claims.map(getClaimStatus);
+    const scoredCount = statuses.filter((status) => SCORED_VERDICTS.includes(status)).length;
     const verdicts = VERDICTS
         .map((status) => [status, statuses.filter((item) => item === status).length])
         .filter(([, count]) => count > 0)
@@ -219,7 +222,7 @@ function renderSummary(score, claims, verificationStatus, explanation) {
         : "";
 
     const scoreHtml = score !== null
-        ? `<div class="summary-score-value">${score}<span>/100</span></div><p class="summary-score-label">Trust score</p>`
+        ? `<div class="summary-score-value">${score}<span>/100</span></div><p class="summary-score-label">Trust score, based on ${scoredCount} of ${claims.length} claim${claims.length === 1 ? "" : "s"}</p>`
         : `<p class="summary-status">${verificationStatus === "AI_UNAVAILABLE"
             ? "No trust score: the AI services were unavailable"
             : "Insufficient evidence for an overall trust score"}</p>`;
@@ -234,14 +237,13 @@ function renderSummary(score, claims, verificationStatus, explanation) {
     `;
 }
 
-function renderReport(data) {
-    const claims = data.extracted_claims || data.claims || [];
-    const analysis = data.headline_analysis || data.headlineAnalysis || {};
-    const headline = analysis.headline || data.headline || data.title || "No headline available.";
-    const explanation = data.explanation || "No overall explanation available.";
+// Social media posts often have no headline, so there is nothing to analyze.
+function renderHeadlineAnalysis(headline, analysis) {
+    if (!headline) {
+        return "";
+    }
 
-    resultDiv.innerHTML = `
-        ${renderSummary(getTrustScore(data), claims, data.verification_status, explanation)}
+    return `
         <section class="result-card headline-analysis" aria-labelledby="headline-analysis-title">
             <h2 id="headline-analysis-title">Headline analysis</h2>
             <p class="headline-value">${escapeHtml(cleanText(headline))}</p>
@@ -251,6 +253,18 @@ function renderReport(data) {
                 ${renderHeadlineCheck("Sensationalism", analysis.sensationalism)}
             </div>
         </section>
+    `;
+}
+
+function renderReport(data) {
+    const claims = data.extracted_claims || data.claims || [];
+    const analysis = data.headline_analysis || data.headlineAnalysis || {};
+    const headline = analysis.headline || data.headline || data.title || "";
+    const explanation = data.explanation || "No overall explanation available.";
+
+    resultDiv.innerHTML = `
+        ${renderSummary(getTrustScore(data), claims, data.verification_status, explanation)}
+        ${renderHeadlineAnalysis(headline, analysis)}
         <section class="result-card claims-section" aria-labelledby="claims-title">
             <div class="section-heading">
                 <h2 id="claims-title">Extracted claims</h2>
@@ -267,7 +281,7 @@ function renderLoading() {
     resultDiv.innerHTML = `
         <div class="state-card loading-state" role="status" aria-live="polite" aria-busy="true">
             <h2>Analyzing article</h2>
-            <p>Extracting claims and checking independent evidence. This usually takes about a minute.</p>
+            <p>Extracting claims and checking independent evidence. This usually takes under 30 seconds.</p>
             <p class="loading-elapsed" aria-hidden="true">Elapsed <span data-elapsed>0:00</span></p>
         </div>
     `;
