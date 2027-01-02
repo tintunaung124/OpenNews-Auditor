@@ -22,7 +22,7 @@ import uvicorn
 from bs4 import BeautifulSoup, SoupStrainer
 from bs4.dammit import EncodingDetector
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from groq import Groq
@@ -226,6 +226,14 @@ app.mount(
     StaticFiles(directory=str(FRONTEND_DIR)),
     name="static"
 )
+
+
+@app.middleware("http")
+async def check_for_updates(request: Request, call_next: Callable[[Request], Any]) -> Response:
+    """Make browsers ask for a newer version, so they never mix old and new files."""
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @app.get("/")
